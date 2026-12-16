@@ -1,0 +1,43 @@
+#######################################
+# Syntax Coloring Map For EspHaCluster
+#######################################
+
+EspHaCluster	KEYWORD1
+ClusterConfig	KEYWORD1
+NodeRole	KEYWORD1
+GatewayElectionState	KEYWORD1
+
+begin	KEYWORD2
+loop	KEYWORD2
+isLeader	KEYWORD2
+isFollower	KEYWORD2
+isHaReachable	KEYWORD2
+getLocalNodeId	KEYWORD2
+getActiveLeaderId	KEYWORD2
+getActiveLeaderName	KEYWORD2
+getLocalLeaderScore	KEYWORD2
+getRouterRssiEma	KEYWORD2
+getRadioChannel	KEYWORD2
+addSensor	KEYWORD2
+addBinarySensor	KEYWORD2
+addSwitch	KEYWORD2
+addNumber	KEYWORD2
+addButton	KEYWORD2
+setSensorFloat	KEYWORD2
+setBinaryState	KEYWORD2
+setSwitchState	KEYWORD2
+setNumberValue	KEYWORD2
+setBatteryStatus	KEYWORD2
+pushCompactTelemetry	KEYWORD2
+sendTelemetryAndDeepSleep	KEYWORD2
+registerCustomMqttTunnel	KEYWORD2
+publishCustomMqtt	KEYWORD2
+requestClusterNtpEpoch	KEYWORD2
+setLocalReferenceEpoch	KEYWORD2
+
+CLUSTER_ROLE_GATEWAY	LITERAL1
+CLUSTER_ROLE_BATTERY_LEAF	LITERAL1
+GW_STATE_LEADER	LITERAL1
+GW_STATE_FOLLOWER	LITERAL1
+GW_STATE_CANDIDATE	LITERAL1
+GW_STATE_DISCOVERY	LITERAL1

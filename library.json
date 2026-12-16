@@ -1,0 +1,61 @@
+{
+  "name": "EspHaCluster",
+  "version": "1.0.0",
+  "description": "Zero-extra-hardware encrypted ESP-NOW multi-gateway cluster for ESP32 & ESP8266 with Single Wi-Fi Router Leader election, 4s automatic failover, Wi-Fi-less multi-hop range extenders, 60s Home Assistant pairing/revocation, and 3-year Deep Sleep battery nodes with ACK command mailbox.",
+  "keywords": [
+    "esp-now",
+    "home-assistant",
+    "mqtt",
+    "mesh",
+    "failover",
+    "leader-election",
+    "chacha20-poly1305",
+    "low-power",
+    "esp32",
+    "esp8266"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lellosant/EspHaCluster.git"
+  },
+  "authors": [
+    {
+      "name": "lellosant",
+      "url": "https://github.com/lellosant",
+      "maintainer": true
+    }
+  ],
+  "license": "GPL-3.0-only",
+  "frameworks": ["arduino"],
+  "platforms": ["espressif32", "espressif8266"],
+  "headers": "EspHaCluster.h",
+  "examples": [
+    {
+      "name": "01_AutoFailover_Gateway",
+      "base": "examples/01_AutoFailover_Gateway",
+      "files": ["01_AutoFailover_Gateway.ino"]
+    },
+    {
+      "name": "02_WiFiLess_RangeExtender",
+      "base": "examples/02_WiFiLess_RangeExtender",
+      "files": ["02_WiFiLess_RangeExtender.ino"]
+    },
+    {
+      "name": "03_UltraLowPower_Battery_Sensor",
+      "base": "examples/03_UltraLowPower_Battery_Sensor",
+      "files": ["03_UltraLowPower_Battery_Sensor.ino"]
+    },
+    {
+      "name": "04_Advanced_CustomMqttTunnel",
+      "base": "examples/04_Advanced_CustomMqttTunnel",
+      "files": ["04_Advanced_CustomMqttTunnel.ino"]
+    }
+  ],
+  "dependencies": [
+    {
+      "owner": "knolleary",
+      "name": "PubSubClient",
+      "version": "^2.8"
+    }
+  ]
+}

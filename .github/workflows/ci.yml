@@ -1,0 +1,42 @@
+name: PlatformIO Multi-Arch CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        example:
+          - examples/01_AutoFailover_Gateway/01_AutoFailover_Gateway.ino
+          - examples/02_WiFiLess_RangeExtender/02_WiFiLess_RangeExtender.ino
+          - examples/03_UltraLowPower_Battery_Sensor/03_UltraLowPower_Battery_Sensor.ino
+          - examples/04_Advanced_CustomMqttTunnel/04_Advanced_CustomMqttTunnel.ino
+        board:
+          - esp32doit-devkit-v1
+          - esp32-c3-devkitm-1
+          - d1_mini
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO
+        run: pip install -U platformio
+      - name: Build ${{ matrix.example }} on ${{ matrix.board }}
+        run: |
+          if [ "${{ matrix.board }}" = "d1_mini" ]; then
+            PLATFORM="espressif8266"
+          else
+            PLATFORM="espressif32 @ ~6.9.0"
+          fi
+          pio ci "${{ matrix.example }}" --lib="." --board="${{ matrix.board }}" \
+            --project-option="platform=${PLATFORM}" \
+            --project-option="lib_deps=knolleary/PubSubClient @ ^2.8" \
+            --project-option="build_flags=-Wall -Wextra"
