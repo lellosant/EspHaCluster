@@ -19,9 +19,10 @@ struct TrustedNodeRecord {
     char     nodeName[20];
     uint8_t  nodeKey[KEY_LEN];  // Chiave simmetrica dedicata 256-bit
 
-    // Stato runtime Anti-Replay (in RAM)
+    // Stato runtime Anti-Replay con finestra scorrevole a 32 pacchetti per Multi-Hop (in RAM)
     uint16_t lastBootCount;
     uint32_t lastSeqNonce;
+    uint32_t replayBitmap;
     uint32_t lastSeenMs;
     int8_t   lastRssi;
 };

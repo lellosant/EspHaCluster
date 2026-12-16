@@ -3,6 +3,7 @@
 
 #if defined(ESP32)
   #include <Preferences.h>
+  #include <esp_system.h>
   static Preferences sClusterPrefs;
   RTC_DATA_ATTR static esphacluster::RtcFastState sEsp32RtcFast = {0, 0, 0, 0, 0};
 #elif defined(ESP8266)
@@ -37,17 +38,21 @@ void ClusterStorage::begin() {
 
 static bool readRtcMemory(RtcFastState& out) {
 #if defined(ESP32)
-    if (sEsp32RtcFast.magic == RTC_FAST_MAGIC) {
+    // Riusa bootCount da RTC RAM SOLO su vero risveglio da Deep Sleep (evita collisioni nonce dopo reset/upload!)
+    if (esp_reset_reason() == ESP_RST_DEEPSLEEP && sEsp32RtcFast.magic == RTC_FAST_MAGIC) {
         out = sEsp32RtcFast;
         return true;
     }
     return false;
 #elif defined(ESP8266)
-    RtcFastState tmp;
-    if (ESP.rtcUserMemoryRead(64, reinterpret_cast<uint32_t*>(&tmp), sizeof(RtcFastState))) {
-        if (tmp.magic == RTC_FAST_MAGIC) {
-            out = tmp;
-            return true;
+    const rst_info* rinfo = ESP.getResetInfoPtr();
+    if (rinfo && rinfo->reason == REASON_DEEP_SLEEP_AWAKE) {
+        RtcFastState tmp;
+        if (ESP.rtcUserMemoryRead(64, reinterpret_cast<uint32_t*>(&tmp), sizeof(RtcFastState))) {
+            if (tmp.magic == RTC_FAST_MAGIC) {
+                out = tmp;
+                return true;
+            }
         }
     }
     return false;
@@ -269,6 +274,7 @@ bool ClusterStorage::checkAndUpdateAntiReplay(TrustedNodeRecord& rec, uint16_t p
     if (rec.lastBootCount == 0 && rec.lastSeqNonce == 0) {
         rec.lastBootCount = pktBootCount;
         rec.lastSeqNonce  = pktSeqNonce;
+        rec.replayBitmap  = 1UL;
         return true;
     }
 
@@ -277,6 +283,7 @@ bool ClusterStorage::checkAndUpdateAntiReplay(TrustedNodeRecord& rec, uint16_t p
     if (bootDiff > 0) {
         rec.lastBootCount = pktBootCount;
         rec.lastSeqNonce  = pktSeqNonce;
+        rec.replayBitmap  = 1UL;
         return true;
     }
     if (bootDiff < 0) {
@@ -284,12 +291,29 @@ bool ClusterStorage::checkAndUpdateAntiReplay(TrustedNodeRecord& rec, uint16_t p
         return false;
     }
 
-    // Stessa sessione di boot: il contatore seqNonce deve essere strettamente crescente!
-    if (pktSeqNonce <= rec.lastSeqNonce) {
-        return false;
+    // Stessa sessione di boot: finestra scorrevole Anti-Replay a 32 pacchetti (stile RFC 6479 / WireGuard).
+    // Indispensabile nel Multi-Hop: se il chunk N+1 arriva diretto prima che il ripetitore inoltri il chunk N,
+    // il chunk N viene accettato regolarmente invece di essere scartato come replay!
+    if (pktSeqNonce > rec.lastSeqNonce) {
+        uint32_t shift = pktSeqNonce - rec.lastSeqNonce;
+        if (shift >= 32UL) {
+            rec.replayBitmap = 1UL;
+        } else {
+            rec.replayBitmap = (rec.replayBitmap << shift) | 1UL;
+        }
+        rec.lastSeqNonce = pktSeqNonce;
+        return true;
     }
 
-    rec.lastSeqNonce = pktSeqNonce;
+    uint32_t backDiff = rec.lastSeqNonce - pktSeqNonce;
+    if (backDiff >= 32UL) {
+        return false; // Fuori finestra (>32 pacchetti indietro)
+    }
+    uint32_t bit = (1UL << backDiff);
+    if ((rec.replayBitmap & bit) != 0) {
+        return false; // Gia' ricevuto -> vero Replay/Duplicato bloccato!
+    }
+    rec.replayBitmap |= bit;
     return true;
 }
 

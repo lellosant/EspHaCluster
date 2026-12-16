@@ -26,8 +26,8 @@ Nelle installazioni domotiche, agricole o industriali basate su microcontrollori
 
 **`EspHaCluster`** risolve tutti e tre i problemi tramite un protocollo Layer-2 deterministico e cifrato end-to-end che non richiede alcun modulo radio aggiuntivo:
 
-- **Un Solo Client Connesso al Router**: tra tutti i Gateway alimentati a rete elettrica, **esattamente un Leader eletto** (quello con il segnale più stabile) si associa al Router Wi-Fi e al broker MQTT di Home Assistant.
-- **Failover Automatico in ~4 Secondi**: tutti gli altri Gateway restano scollegati dal Router (`0` carico Wi-Fi) monitorando il Leader via ESP-NOW. Se il Leader perde corrente o connessione MQTT, il **secondo Gateway più stabile** subentra automaticamente in circa 4 secondi.
+- **Adaptive Zone Leader (Scelta Automatica Wi-Fi Diretto vs ESP-NOW)**: i Gateway vicini nella stessa zona RF (`Qualità Link Peer ≥ 75%`, 1-hop diretto) eleggono **un solo Leader** (`0` carico ridondante sul Router). Se invece due Gateway sono molto distanti o separati da muri spessi (`Qualità Link Peer < 50%` o solo Multi-Hop) ma hanno **Wi-Fi vicino (`RSSI ≥ -80 dBm`)**, ciascuno opera automaticamente come **Zone Leader** su Wi-Fi diretto + MQTT (con blocco anti-flapping di 10 minuti), continuando a fare da ponte ESP-NOW per eventuali prese o sensori senza Wi-Fi nella propria zona.
+- **Failover Resiliente a Lunga Distanza**: i Gateway Follower restano scollegati dal Router (`0` carico Wi-Fi) monitorando il proprio Zone Leader con finestra anti-perdita da `10 s` (tollera fino a 9 pacchetti persi), grazia Wi-Fi/MQTT Leader da `45 s` e keep-alive RX broadcast dedicato per ESP8266 (`WIFI_AP_STA` nascosto a 0 client).
 - **Ripetitori Multi-Hop Senza Wi-Fi**: i Gateway installati a centinaia di metri fuori dalla portata del Wi-Fi (`wifiSsid = ""`) individuano da soli il canale ESP-NOW del cluster, rilanciano il traffico fino a 3 salti ed espongono i propri attuatori e sensori su Home Assistant.
 - **Autonomia di 2,5–3+ Anni a Batteria**: i nodi in Deep Sleep completano trasmissione cifrata e ricezione di comandi in coda in **`18–28 ms`** grazie al caching del canale in memoria RTC e alla **Mailbox Comandi** incapsulata nell'ACK da `2 ms`.
 
@@ -55,9 +55,13 @@ flowchart LR
 
 ### Elezione Deterministica del Leader e Sicurezza RFC 8439
 
-1. **Valutazione RF Senza Associazione**: i Gateway Follower misurano RSSI medio ($\text{RSSI}_{\text{EMA}}$) e variabilità ($\sigma_{\text{RSSI}}$) tramite una scansione mirata da `110 ms` sull'SSID senza mai connettersi al Router, aggiungendo un bonus di isteresi (`+50 punti` ≈ `6 dBm`) al Leader attivo per impedire oscillazioni (*flapping*).
-2. **Crittografia Autenticata IETF RFC 8439**: ogni frame (`<= 250 byte`) è protetto da **`ChaCha20-Poly1305` a 256 bit con tag di autenticazione completo a 128 bit (`16 byte`)** e verificato all'avvio tramite il vettore di test ufficiale RFC 8439 §2.8.2.
-3. **Relay Multi-Hop Zero-Trust**: i campi `TTL` e `hopCount` vengono normalizzati nel calcolo dell'AAD, consentendo ai Gateway ripetitori intermedi di inoltrare i pacchetti senza conoscere la chiave privata `NODE_KEY` a 256 bit del sensore.
+1. **Valutazione RF Senza Associazione & Adaptive Zone Leader**: i Gateway Follower misurano RSSI medio ($\text{RSSI}_{\text{EMA}}$) verso il Router e la qualità reale del link ESP-NOW verso il Peer Leader (`getPeerLinkQualityPct()`, `0..100%`). Se il peer è vicino (`≥ 75%`), restano in Follower a zero carico Wi-Fi; se il peer è lontano/instabile (`< 50%`) ma il Router Wi-Fi è vicino (`≥ -80 dBm`), passano automaticamente a **Zone Leader** su Wi-Fi diretto (con blocco anti-flapping di 10 minuti). I nodi senza Wi-Fi o con Wi-Fi debole (`< -80 dBm`) restano invece in Follower inoltrando il traffico verso `NODE_ID_LEADER` attraverso eventuali ripetitori Multi-Hop intermedi.
+2. **Tunnel MQTT Frammentato con Riassemblaggio Cumulativo, ACK End-to-End & Auto-Rediscovery**: `publishCustomMqtt()` frammenta payload JSON fino a `1.086 byte` (8 chunk da `144 byte`), attende un **ACK crittografato end-to-end** dal Leader dopo la pubblicazione su Mosquitto e ritrasmette fino a 3 volte mantenendo lo stesso `transferId` (così basta ricevere il singolo chunk mancante per completare subito il messaggio). Al riavvio sia di **Home Assistant** sia del broker **Mosquitto**, il Leader e tutti i Follower ripubblicano automaticamente Auto-Discovery e stato entro ~1 secondo.
+3. **Crittografia Autenticata IETF RFC 8439 & Finestra Anti-Replay a 32 Pacchetti (RFC 6479)**: ogni frame (`<= 250 byte`) è protetto da **`ChaCha20-Poly1305` a 256 bit con tag a 128 bit (`16 byte`)**, auto-riallineamento in NVS/LittleFS delle chiavi Gateway al cambio di `networkId`/`installPassphrase` e **finestra scorrevole Anti-Replay a 32 pacchetti** (indispensabile in Multi-Hop quando un chunk diretto e uno rilanciato da un ripetitore arrivano in ordine invertito).
+4. **Ottimizzazioni Radio HAL Cross-Platform (`ESP8266` / `ESP32` / `ESP32-C3` / `ESP32-S3`)**:
+   - **ESP8266**: in modalità Follower mantiene attivo un SoftAP nascosto a `0` client (`WIFI_AP_STA` + `WIFI_NONE_SLEEP`) bloccato sul canale ESP-NOW per impedire al filtro baseband NonOS di scartare i frame broadcast, tornando in `WIFI_STA` puro quando eletto Leader.
+   - **ESP32 / ESP32-C3 / ESP32-S3**: mantiene il ricevitore sempre sveglio (`WIFI_PS_NONE`) per non perdere pacchetti asincroni tra i DTIM ed evita qualsiasi scansione SSID durante l'handshake `WiFi.begin()`.
+5. **Relay Multi-Hop Zero-Trust**: i campi `TTL` e `hopCount` vengono normalizzati nel calcolo dell'AAD, consentendo ai Gateway ripetitori intermedi di inoltrare i pacchetti senza conoscere la chiave privata `NODE_KEY` a 256 bit del sensore.
 
 ---
 
@@ -169,6 +173,45 @@ void setup() {
 
 void loop() {}
 ```
+
+### 4. Tunnel MQTT Trasparente & NTP Remoto (`registerCustomMqttTunnel`)
+
+Ideale per integrare progetti MQTT complessi già esistenti (termostati, controller cancelli/pollai, prese smart) senza riscrivere la logica applicativa:
+
+```cpp
+cluster.registerCustomMqttTunnel(
+    "miodispositivo/cmd/+",          // Wildcard comandi sottoscritta dal Leader e inoltrata via ESP-NOW
+    "miodispositivo/availability",   // Topic LWT / Availability gestito automaticamente
+    [](const char* topic, const char* payload) {
+        // Eseguito identicamente sia da Leader (MQTT diretto) sia da Follower (via ESP-NOW Multi-Hop)!
+    },
+    []() {
+        // Invocato automaticamente al boot, cambio Leader, riavvio Home Assistant o riavvio Mosquitto!
+        cluster.publishCustomMqtt("homeassistant/switch/md/rele/config", "{...}", true);
+        cluster.publishCustomMqtt("miodispositivo/st/rele", "OFF", true);
+    }
+);
+```
+
+> **Best Practice per il Tunnel MQTT**:
+> - Mantieni i **topic** entro **`55 caratteri`** (`PayloadTunnelMqttPub::topic[56]`), usando uno slug corto nel topic di Auto-Discovery (es. `homeassistant/switch/pg/faro/config`) e lasciando l'`uniq_id` completo dentro il payload JSON (fino a `1.086 byte`).
+> - Per attuatori real-time su tratte radio molto deboli o Multi-Hop (es. relè luci/porte), pubblica lo stato su un topic dedicato da **1 singolo pacchetto** (es. `"ON"`/`"OFF"`, 2–3 byte) oltre all'eventuale JSON diagnostico completo.
+
+---
+
+## Riferimento Rapido API
+
+| Metodo | Ruolo | Descrizione |
+| :--- | :---: | :--- |
+| `bool begin(const ClusterConfig& cfg)` | Tutti | Esegue self-test RFC 8439, allinea chiavi NVS/LittleFS e avvia la radio ESP-NOW. |
+| `void loop()` | Gateway | Processa frame RX, routing Multi-Hop, macchina a stati Leader/Follower e client MQTT. |
+| `bool isLeader() const` | Gateway | `true` se il nodo è attualmente connesso direttamente al Router Wi-Fi / MQTT. |
+| `bool isHaReachable() const` | Gateway | `true` se Home Assistant è raggiungibile (direttamente da Leader o via ESP-NOW da Follower). |
+| `uint8_t getPeerLinkQualityPct() const` | Gateway | Qualità in tempo reale (`0..100%`) del collegamento ESP-NOW verso il Peer Leader. |
+| `void registerCustomMqttTunnel(...)` | Gateway | Registra filtro comandi MQTT, topic availability e callback di Auto-Rediscovery. |
+| `bool publishCustomMqtt(topic, payload, retain)` | Gateway | Pubblica su MQTT (se Leader) o via tunnel cifrato con ACK End-to-End + Retry cumulativo (se Follower). |
+| `bool requestClusterNtpEpoch(uint32_t& epoch)` | Gateway | Richiede l'ora UTC via SNTP diretto (se Leader) o mediata via ESP-NOW dal Leader (se Follower). |
+| `void sendTelemetryAndDeepSleep(uint32_t sec)` | Leaf | Invia telemetria cifrata, ritira comandi dalla Mailbox in `2 ms` ed entra in Deep Sleep. |
 
 ---
 

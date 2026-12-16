@@ -20,12 +20,13 @@ static PubSubClient    sClusterMqtt(sClusterWifiClient);
 static EspHaCluster*   sActiveInstance = nullptr;
 
 static const uint32_t HEARTBEAT_INTERVAL_MS       = 1000UL;
-static const uint32_t LEADER_TIMEOUT_MS           = 3600UL;
-static const uint32_t ELECTION_WINDOW_MS          = 480UL;
-static const uint32_t DISCOVERY_LISTEN_MS         = 2300UL;
+static const uint32_t LEADER_TIMEOUT_MS           = 10000UL;   // Tollera fino a 9 pacchetti ESP-NOW persi a lunga distanza
+static const uint32_t ELECTION_WINDOW_MS          = 600UL;
+static const uint32_t DISCOVERY_LISTEN_MS         = 2600UL;
 static const uint32_t ROUTER_PASSIVE_SCAN_MS      = 1800000UL; // 30 min su Follower per aggiornare RSSI senza associarsi
-static const uint32_t LEADER_MQTT_FAIL_MAX_MS     = 12000UL;   // Se Leader perde Router/MQTT >12s, cede il ruolo!
+static const uint32_t LEADER_MQTT_FAIL_MAX_MS     = 45000UL;   // Se Leader perde Router/MQTT >45s, cede il ruolo (evita ping-pong con Wi-Fi debole)
 static const uint32_t PAIRING_DURATION_MS         = 60000UL;   // Finestra Pairing Home Assistant: 60 secondi
+static const uint32_t DISCOVER_DWELL_MS           = 80UL;      // Ascolto per canale durante lo sweep (il Leader risponde in ~15-40ms)
 
 static void mqttStaticTrampoline(char* topic, byte* payload, unsigned int length) {
     if (sActiveInstance) {
@@ -86,6 +87,16 @@ EspHaCluster::EspHaCluster()
       _nextTunnelTransferId(1),
       _lastTunnelRegTxMs(0),
       _needFollowerRediscover(false),
+      _discoverReplySeen(false),
+      _discoverySweepFails(0),
+      _peerLinkQualityPct(100),
+      _lastPeerQualityTickMs(0),
+      _zoneLeaderHoldUntilMs(0),
+      _otherLeaderId(0),
+      _otherLeaderLastHbMs(0),
+      _otherLeaderCleanStreak(0),
+      _leaderTunnelAckSeen(false),
+      _fastTunnelRegLeft(3),
       _dedupIdx(0) {
     memset(_localMac, 0, sizeof(_localMac));
     memset(_currentLeaderName, 0, sizeof(_currentLeaderName));
@@ -128,13 +139,17 @@ bool EspHaCluster::begin(const ClusterConfig& cfg) {
     ClusterRadioHal::getLocalMacAndId(_localMac, _localNodeId);
     ClusterCrypto::deriveNetworkKeys(_cfg.installPassphrase, _cfg.networkId, _installKey, _broadcastKey);
 
-    // Se siamo un Gateway con autoTrustGatewaysWithPassphrase e non abbiamo ancora una chiave assegnata,
-    // usiamo la chiave deterministica sicura derivata da Passphrase + NodeId e ci auto-registriamo in Whitelist.
+    // Se siamo un Gateway con autoTrustGatewaysWithPassphrase, deriviamo SEMPRE la chiave deterministica
+    // dalla Passphrase + NetworkId attuali: se in Flash/NVS era rimasta una chiave vecchia (es. dopo cambio
+    // CLUSTER_NETWORK_ID o CLUSTER_PASSPHRASE in config.h), la aggiorniamo automaticamente!
     if (_cfg.role == CLUSTER_ROLE_GATEWAY) {
-        if (!_identity.hasAssignedNodeKey && _cfg.autoTrustGatewaysWithPassphrase) {
+        if (_cfg.autoTrustGatewaysWithPassphrase) {
             uint8_t gwKey[KEY_LEN];
             deriveDeterministicGatewayKey(_localNodeId, gwKey);
-            ClusterStorage::saveAssignedNodeKey(gwKey, _identity);
+            if (!_identity.hasAssignedNodeKey || memcmp(_identity.ownNodeKey, gwKey, KEY_LEN) != 0) {
+                ClusterStorage::saveAssignedNodeKey(gwKey, _identity);
+                Serial.println("[CLUSTER] Chiave crittografica Gateway riallineata con NetworkID/Passphrase attuali.");
+            }
         }
         if (_identity.hasAssignedNodeKey) {
             ClusterStorage::upsertTrustedNode(_whitelist, _localNodeId, true, _cfg.nodeName, _identity.ownNodeKey);
@@ -438,9 +453,24 @@ void EspHaCluster::processIncomingFrames() {
         const uint8_t* cipherPtr = raw.data + sizeof(FrameHeader);
         const uint8_t* tagPtr    = cipherPtr + hdr.payloadLen;
 
+        bool usedFallbackDerivedKey = false;
         if (!ClusterCrypto::decryptAEAD(verifyKey, hdr, cipherPtr, hdr.payloadLen, tagPtr, plainBuf)) {
-            continue; // Tag crittografico invalido -> pacchetto contraffatto o altra chiave!
+            // Auto-riparazione se un Gateway fratello ha aggiornato la chiave deterministica rispetto alla vecchia cache Whitelist
+            if (slot == KEY_SLOT_NODE_KEY && senderRec && !senderRec->revoked &&
+                _cfg.autoTrustGatewaysWithPassphrase && !getFrameIsBattery(hdr.flags)) {
+                deriveDeterministicGatewayKey(hdr.srcNodeId, derivedTempKey);
+                if (ClusterCrypto::decryptAEAD(derivedTempKey, hdr, cipherPtr, hdr.payloadLen, tagPtr, plainBuf)) {
+                    ClusterStorage::upsertTrustedNode(_whitelist, hdr.srcNodeId, true, senderRec->nodeName, derivedTempKey);
+                    senderRec = ClusterStorage::findNode(_whitelist, hdr.srcNodeId);
+                    usedFallbackDerivedKey = true;
+                } else {
+                    continue;
+                }
+            } else {
+                continue; // Tag crittografico invalido -> pacchetto contraffatto o altra chiave!
+            }
         }
+        (void)usedFallbackDerivedKey;
 
         // Se era un Gateway auto-trusted non ancora salvato in Whitelist, registriamolo e verifichiamo Anti-Replay
         if (!senderRec && verifyKey == derivedTempKey) {
@@ -493,6 +523,7 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                     ClusterRadioHal::setChannel(_clusterChannel);
                 }
                 _currentLeaderId = rep.leaderNodeId;
+                _discoverReplySeen = true;
             }
             break;
         }
@@ -508,22 +539,86 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
 
             if (_cfg.role != CLUSTER_ROLE_GATEWAY) break;
 
+            // Un Heartbeat valido ricevuto durante lo sweep significa: canale e Leader trovati!
+            _discoverReplySeen = true;
+
+            uint32_t nowMs = millis();
+            bool hasWifiCreds = (_cfg.wifiSsid != nullptr && _cfg.wifiSsid[0] != '\0' &&
+                                 _cfg.mqttHost != nullptr && _cfg.mqttHost[0] != '\0');
+            bool localWifiIsGood = (hasWifiCreds && _routerSignalValid && _routerRssiEma >= -80);
             bool otherIsEsp32 = getFrameIsEsp32(hdr.flags);
+
             if (_gwState == GW_STATE_LEADER) {
-                // Risoluzione immediata Anti-Split-Brain: se un altro Leader ha Score migliore, facciamo step-down!
+                // Risoluzione Anti-Split-Brain con supporto Adaptive Zone Leader:
+                // - Se il nostro Wi-Fi/MQTT e' giu' o debole (< -80 dBm), cediamo subito a un Leader migliore.
+                // - Se invece abbiamo Wi-Fi vicino/forte (>= -80 dBm) e MQTT connesso, cediamo SOLO se l'altro
+                //   Leader e' DAVVERO VICINO (hopCount == 0 e 6 Heartbeat consecutivi 1Hz senza perdite!).
+                //   Se il peer e' lontano/dietro muri, restiamo connessi direttamente al Wi-Fi (Zone Leader)!
                 if (!isLocalCandidateBetterThan(hb.leaderScore, otherIsEsp32, hdr.srcNodeId, false)) {
-                    Serial.printf("[CLUSTER] Rilevato Leader migliore '%s' [%08lX, Score %u > %u] -> Step-down a FOLLOWER!\n",
-                                  hb.leaderName, static_cast<unsigned long>(hdr.srcNodeId), hb.leaderScore, _localScore);
-                    stepDownToFollower(hdr.srcNodeId, hb.leaderScore, hb.leaderName, hb.wifiChannel);
+                    if (hdr.hopCount == 0 && hdr.srcNodeId == _otherLeaderId &&
+                        (nowMs - _otherLeaderLastHbMs) <= 1550UL) {
+                        if (_otherLeaderCleanStreak < 20) _otherLeaderCleanStreak++;
+                    } else {
+                        _otherLeaderId = hdr.srcNodeId;
+                        _otherLeaderCleanStreak = (hdr.hopCount == 0) ? 1 : 0;
+                    }
+                    _otherLeaderLastHbMs = nowMs;
+
+                    bool holdActive = (_zoneLeaderHoldUntilMs != 0 &&
+                                       static_cast<int32_t>(_zoneLeaderHoldUntilMs - nowMs) > 0 &&
+                                       sClusterMqtt.connected());
+                    bool peerIsCloseAndSolid = (hdr.hopCount == 0 && _otherLeaderCleanStreak >= 6);
+                    bool shouldStepDown = (!localWifiIsGood || !sClusterMqtt.connected())
+                                              ? (hb.mqttConnected != 0 || hdr.hopCount == 0)
+                                              : (!holdActive && peerIsCloseAndSolid);
+
+                    if (shouldStepDown) {
+                        Serial.printf("[CLUSTER] Rilevato Leader migliore e VICINO '%s' [%08lX, Score %u > %u] -> Step-down a FOLLOWER!\n",
+                                      hb.leaderName, static_cast<unsigned long>(hdr.srcNodeId), hb.leaderScore, _localScore);
+                        stepDownToFollower(hdr.srcNodeId, hb.leaderScore, hb.leaderName, hb.wifiChannel);
+                    }
                 }
             } else {
+                // Se siamo gia' FOLLOWER agganciati a un Zone Leader vicino/stabile (< 1.8s dall'ultimo HB),
+                // ignoriamo eventuali Heartbeat sporadici di un altro Zone Leader lontano, ma se il vecchio Leader
+                // ha appena fatto step-down (> 1.8s di silenzio) accettiamo subito il nuovo anche in Multi-Hop!
+                if (_gwState == GW_STATE_FOLLOWER && _currentLeaderId != 0 && hdr.srcNodeId != _currentLeaderId) {
+                    bool currentStillHealthy = ((nowMs - _lastLeaderHbMs) < 1800UL && _peerLinkQualityPct >= 65);
+                    bool challengerBetter = (hb.mqttConnected != 0 && hb.leaderScore > (_currentLeaderScore + 40));
+                    if (currentStillHealthy && !challengerBetter) {
+                        break;
+                    }
+                }
+
                 bool leaderChanged = (_currentLeaderId != hdr.srcNodeId);
+                uint32_t dt = (_lastLeaderHbMs != 0 && nowMs > _lastLeaderHbMs && !leaderChanged)
+                                  ? (nowMs - _lastLeaderHbMs)
+                                  : 1000UL;
+                uint8_t instQ = (hdr.hopCount > 0)
+                                    ? 45
+                                    : ((dt <= 1550UL) ? 100 : ((dt <= 2600UL) ? 55 : ((dt <= 4000UL) ? 30 : 15)));
+                if (leaderChanged) {
+                    _peerLinkQualityPct = (hdr.hopCount > 0) ? 55 : 85;
+                    _leaderTunnelAckSeen = false;
+                } else {
+                    _peerLinkQualityPct = static_cast<uint8_t>(
+                        (static_cast<uint16_t>(_peerLinkQualityPct) * 3U + instQ) / 4U);
+                }
+
+                bool prevLeaderMqttUp = _currentLeaderMqttUp;
                 _currentLeaderId     = hdr.srcNodeId;
                 _currentLeaderScore  = hb.leaderScore;
                 _currentLeaderMqttUp = (hb.mqttConnected != 0);
                 strncpy(_currentLeaderName, hb.leaderName, sizeof(_currentLeaderName) - 1);
                 _currentLeaderName[sizeof(_currentLeaderName) - 1] = '\0';
-                _lastLeaderHbMs      = millis();
+                _lastLeaderHbMs      = nowMs;
+
+                // Se Mosquitto si era riavviato (mqttConnected 0 -> 1), forza subito il re-invio di Discovery + Stato!
+                if (!prevLeaderMqttUp && _currentLeaderMqttUp && _gwState == GW_STATE_FOLLOWER) {
+                    _needFollowerRediscover = true;
+                    _lastTunnelRegTxMs = 0;
+                    _fastTunnelRegLeft = 3;
+                }
 
                 if (hb.wifiChannel >= 1 && hb.wifiChannel <= 13 && hb.wifiChannel != _clusterChannel) {
                     _clusterChannel = hb.wifiChannel;
@@ -532,13 +627,24 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                     ClusterRadioHal::setChannel(_clusterChannel);
                 }
 
-                if (_gwState == GW_STATE_DISCOVERY || _gwState == GW_STATE_CANDIDATE) {
-                    if (_currentLeaderMqttUp || !isLocalCandidateBetterThan(hb.leaderScore, otherIsEsp32, hdr.srcNodeId, true)) {
+                if (_gwState == GW_STATE_DISCOVERY) {
+                    // Se il Leader sentito e' raggiungibile solo in Multi-Hop (lontano) e noi abbiamo Wi-Fi vicino,
+                    // NON diventiamo Follower del peer lontano: proseguiamo verso Wi-Fi diretto!
+                    bool peerTooFarForGoodWifi = (hdr.hopCount > 0 && localWifiIsGood);
+                    if (!peerTooFarForGoodWifi &&
+                        (_currentLeaderMqttUp || !isLocalCandidateBetterThan(hb.leaderScore, otherIsEsp32, hdr.srcNodeId, true))) {
+                        stepDownToFollower(hdr.srcNodeId, hb.leaderScore, hb.leaderName, hb.wifiChannel);
+                    }
+                } else if (_gwState == GW_STATE_CANDIDATE) {
+                    // Durante un subentro/elezione (CANDIDATE), cedi SOLO se l'altro Leader e' vicino e ha uno Score migliore!
+                    bool peerTooFarForGoodWifi = (hdr.hopCount > 0 && localWifiIsGood);
+                    if (!peerTooFarForGoodWifi && !isLocalCandidateBetterThan(hb.leaderScore, otherIsEsp32, hdr.srcNodeId, true)) {
                         stepDownToFollower(hdr.srcNodeId, hb.leaderScore, hb.leaderName, hb.wifiChannel);
                     }
                 } else if (leaderChanged) {
                     _needFollowerRediscover = true;
                     _lastTunnelRegTxMs = 0;
+                    _fastTunnelRegLeft = 3;
                 }
             }
             break;
@@ -549,9 +655,16 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
             PayloadHeartbeat claim;
             memcpy(&claim, plain, sizeof(claim));
             bool otherIsEsp32 = getFrameIsEsp32(hdr.flags);
+            bool hasWifiCreds = (_cfg.wifiSsid != nullptr && _cfg.wifiSsid[0] != '\0' &&
+                                 _cfg.mqttHost != nullptr && _cfg.mqttHost[0] != '\0');
+            bool localWifiIsGood = (hasWifiCreds && _routerSignalValid && _routerRssiEma >= -80);
 
             if (!isLocalCandidateBetterThan(claim.leaderScore, otherIsEsp32, hdr.srcNodeId, _gwState == GW_STATE_LEADER)) {
-                if (_gwState == GW_STATE_CANDIDATE || _gwState == GW_STATE_LEADER) {
+                if (_gwState == GW_STATE_CANDIDATE) {
+                    if (!(hdr.hopCount > 0 && localWifiIsGood)) {
+                        stepDownToFollower(hdr.srcNodeId, claim.leaderScore, claim.leaderName, claim.wifiChannel);
+                    }
+                } else if (_gwState == GW_STATE_LEADER && (!localWifiIsGood || !sClusterMqtt.connected()) && hdr.hopCount == 0) {
                     stepDownToFollower(hdr.srcNodeId, claim.leaderScore, claim.leaderName, claim.wifiChannel);
                 }
             } else if (_gwState == GW_STATE_LEADER) {
@@ -800,7 +913,7 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
         }
 
         case PKT_TUNNEL_MQTT_PUB: {
-            if (_gwState != GW_STATE_LEADER || plainLen < 64) break;
+            if (_gwState != GW_STATE_LEADER || plainLen < 62) break;
             PayloadTunnelMqttPub chunk;
             memset(&chunk, 0, sizeof(chunk));
             memcpy(&chunk, plain, (plainLen < sizeof(chunk)) ? plainLen : sizeof(chunk));
@@ -815,6 +928,9 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                 singlePayload[chunk.dataLen] = '\0';
                 if (sClusterMqtt.connected() && chunk.topic[0] != '\0') {
                     sClusterMqtt.publish(chunk.topic, singlePayload, chunk.retained != 0);
+                }
+                if (getFrameAckReq(hdr.flags)) {
+                    sendTunnelAck(hdr.srcNodeId);
                 }
                 break;
             }
@@ -868,6 +984,7 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                     sClusterMqtt.publish(slot->topic, reinterpret_cast<const char*>(slot->buffer), slot->retained != 0);
                 }
                 slot->srcNodeId = 0; // Libera lo slot
+                sendTunnelAck(hdr.srcNodeId);
             }
             break;
         }
@@ -945,11 +1062,17 @@ void EspHaCluster::enterLeaderMode() {
     Serial.printf("[CLUSTER] >>> ELETTO GATEWAY LEADER ('%s' [%08lX], Score %u) -> Connessione al Router Wi-Fi e Home Assistant!\n",
                   _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _localScore);
 
+    // FIX: il Leader associato al router deve restare SEMPRE con la radio in ascolto (NONE_SLEEP / PS_NONE):
+    // in Modem Sleep il ricevitore e' spento tra i beacon e il Leader perde probe, heartbeat dei Follower
+    // e comandi ESP-NOW (e' il motivo per cui i nodi non lo trovavano).
     ClusterRadioHal::connectToRouter(_cfg.wifiSsid, _cfg.wifiPassword, _cfg.wifiHostname,
-                                     _cfg.maxTxPower, _cfg.enableModemSleep);
+                                     _cfg.maxTxPower, false);
     _lastWifiAttemptMs = millis();
+    _lastRouterScanMs  = millis();
     _lastMqttAttemptMs = 0;
     _lastHeartbeatTxMs = 0;
+    _otherLeaderId = 0;
+    _otherLeaderCleanStreak = 0;
 }
 
 void EspHaCluster::stepDownToFollower(uint32_t newLeaderId, uint16_t newScore, const char* newName, uint8_t channel) {
@@ -959,7 +1082,11 @@ void EspHaCluster::stepDownToFollower(uint32_t newLeaderId, uint16_t newScore, c
     _currentLeaderId    = newLeaderId;
     _currentLeaderScore = newScore;
     strncpy(_currentLeaderName, newName ? newName : "Leader", sizeof(_currentLeaderName) - 1);
-    _lastLeaderHbMs     = millis();
+    _lastLeaderHbMs         = millis();
+    _peerLinkQualityPct     = 85;
+    _lastPeerQualityTickMs  = millis();
+    _otherLeaderCleanStreak = 0;
+    _leaderTunnelAckSeen    = false;
 
     if (channel >= 1 && channel <= 13) {
         _clusterChannel = channel;
@@ -980,6 +1107,7 @@ void EspHaCluster::stepDownToFollower(uint32_t newLeaderId, uint16_t newScore, c
 
     _needFollowerRediscover = true;
     _lastTunnelRegTxMs      = 0;
+    _fastTunnelRegLeft      = 3;
     updateLocalLeaderScore();
 }
 
@@ -1016,10 +1144,18 @@ void EspHaCluster::runGatewayStateMachine() {
         case GW_STATE_DISCOVERY: {
             uint32_t jitterWait = DISCOVERY_LISTEN_MS + (_localNodeId % 350UL);
             if ((now - _stateEnteredMs) >= jitterWait) {
-                if (!hasWifiCreds) {
-                    // Gateway senza Wi-Fi: non si candida mai a Leader, cerca il canale ESP-NOW degli altri Gateway!
-                    discoverClusterChannelQuick();
+                // FIX: se il router non e' raggiungibile (o il nodo non ha Wi-Fi) cerca PRIMA il canale
+                // del cluster con uno sweep 1..13. Prima un nodo che non vedeva il router si eleggeva
+                // subito Leader (Score 10) restando su un canale a caso senza mai sentire il vero Leader.
+                bool needSweep = (!hasWifiCreds) || (!_routerSignalValid && _discoverySweepFails < 3);
+                if (needSweep) {
+                    bool found = discoverClusterChannelQuick();
                     _stateEnteredMs = millis();
+                    if (found) {
+                        _discoverySweepFails = 0;
+                    } else if (hasWifiCreds) {
+                        _discoverySweepFails++;
+                    }
                     break;
                 }
                 _gwState = GW_STATE_CANDIDATE;
@@ -1074,18 +1210,49 @@ void EspHaCluster::runGatewayStateMachine() {
                 break;
             }
 
-            // 2. Se il nostro segnale e' NETTAMENTE superiore a quello del Leader attuale (+60 punti), candidiamoci!
+            // 1B. Decadimento continuo qualita' link ESP-NOW verso il Peer Leader & promozione a Wi-Fi Diretto!
+            if ((now - _lastPeerQualityTickMs) >= 1500UL) {
+                _lastPeerQualityTickMs = now;
+                if ((now - _lastLeaderHbMs) >= 1600UL) {
+                    _peerLinkQualityPct = static_cast<uint8_t>((static_cast<uint16_t>(_peerLinkQualityPct) * 3U) / 4U);
+                }
+            }
+
+            bool localWifiIsGood = (hasWifiCreds && _routerSignalValid && _routerRssiEma >= -80);
+            if (localWifiIsGood && (now - _stateEnteredMs) >= 12000UL && _peerLinkQualityPct < 50) {
+                Serial.printf("[CLUSTER] Peer Leader '%s' lontano/instabile (Qualita' ESP-NOW %u%%) ma Wi-Fi vicino (%d dBm) -> Passo a Wi-Fi Diretto (Zone Leader)!\n",
+                              _currentLeaderName, _peerLinkQualityPct, _routerRssiEma);
+                _zoneLeaderHoldUntilMs = now + 600000UL; // Mantieni Wi-Fi diretto stabile per almeno 10 minuti
+                enterLeaderMode();
+                break;
+            }
+
+            // 2. Se il Peer e' vicino ma il nostro segnale Wi-Fi e' NETTAMENTE superiore (+65 punti), candidiamoci!
             if (_routerSignalValid && _localScore > (_currentLeaderScore + 65) && (now - _stateEnteredMs) > 30000UL) {
                 Serial.printf("[CLUSTER] Segnale locale molto piu' stabile del Leader (%u vs %u) -> Avvio subentro!\n",
                               _localScore, _currentLeaderScore);
                 _gwState = GW_STATE_CANDIDATE;
                 _stateEnteredMs = now;
+
+                PayloadHeartbeat claim;
+                memset(&claim, 0, sizeof(claim));
+                claim.leaderScore   = _localScore;
+                claim.routerRssiEma = _routerRssiEma;
+                claim.wifiChannel   = _clusterChannel;
+                strncpy(claim.leaderName, _cfg.nodeName, sizeof(claim.leaderName) - 1);
+                sendEncryptedPacket(PKT_ELECTION_CLAIM, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr,
+                                    &claim, sizeof(claim), DEFAULT_MAX_TTL, false);
+                break;
             }
 
-            // 3. Rinnova registrazione Tunnel MQTT presso il Leader ogni 25s (e subito dopo un cambio Leader!)
+            // 3. Rinnova registrazione Tunnel MQTT presso il Leader attivo (NODE_ID_LEADER: attraversa automaticamente
+            //    qualsiasi ripetitore Multi-Hop come Presa e arriva sempre a chi e' davvero LEADER in quel momento!).
+            //    All'avvio o dopo un cambio Leader invia 3 registrazioni rapide ogni 2.5s per zero perdite su segnale debole.
+            uint32_t regIntervalMs = (_fastTunnelRegLeft > 0) ? 2500UL : 25000UL;
             if (_hasLocalCustomTunnel && _currentLeaderMqttUp &&
-                (_lastTunnelRegTxMs == 0 || (now - _lastTunnelRegTxMs) >= 25000UL)) {
+                (_lastTunnelRegTxMs == 0 || (now - _lastTunnelRegTxMs) >= regIntervalMs)) {
                 _lastTunnelRegTxMs = now;
+                if (_fastTunnelRegLeft > 0) _fastTunnelRegLeft--;
                 PayloadTunnelSubReg reg;
                 memset(&reg, 0, sizeof(reg));
                 strncpy(reg.nodeName, _cfg.nodeName, sizeof(reg.nodeName) - 1);
@@ -1156,10 +1323,12 @@ void EspHaCluster::runLeaderMqttLoop() {
 
     if (!wifiOk) {
         if (_leaderMqttDownSinceMs == 0) _leaderMqttDownSinceMs = now;
-        if ((now - _lastWifiAttemptMs) >= 10000UL) {
+        if ((now - _lastWifiAttemptMs) >= 20000UL) {
             _lastWifiAttemptMs = now;
+            Serial.printf("[CLUSTER-WIFI] Tentativo riconnessione a '%s' (stato WiFi=%d)...\n",
+                          _cfg.wifiSsid, static_cast<int>(WiFi.status()));
             ClusterRadioHal::connectToRouter(_cfg.wifiSsid, _cfg.wifiPassword, _cfg.wifiHostname,
-                                             _cfg.maxTxPower, _cfg.enableModemSleep);
+                                             _cfg.maxTxPower, false);
         }
         return;
     }
@@ -1168,7 +1337,7 @@ void EspHaCluster::runLeaderMqttLoop() {
 
     if (!sClusterMqtt.connected()) {
         if (_leaderMqttDownSinceMs == 0) _leaderMqttDownSinceMs = now;
-        if ((now - _lastMqttAttemptMs) >= 5000UL) {
+        if (_lastMqttAttemptMs == 0 || (now - _lastMqttAttemptMs) >= 5000UL) {
             _lastMqttAttemptMs = now;
 
             char clientId[40];
@@ -1186,7 +1355,8 @@ void EspHaCluster::runLeaderMqttLoop() {
             if (ok) {
                 _leaderMqttDownSinceMs = 0;
                 updateLocalLeaderScore();
-                Serial.printf("[CLUSTER-MQTT] Leader connesso a Home Assistant MQTT (Canale Wi-Fi %u)!\n", _clusterChannel);
+                Serial.printf("[CLUSTER-MQTT] Leader connesso a Home Assistant MQTT (IP %s, Canale %u)!\n",
+                              WiFi.localIP().toString().c_str(), _clusterChannel);
 
                 sClusterMqtt.publish(availTopic, "online", true);
 
@@ -1210,13 +1380,20 @@ void EspHaCluster::runLeaderMqttLoop() {
                     }
                 }
 
-                // Ri-sottoscrivi eventuali Gateway Follower gia' registrati
+                // Ri-sottoscrivi eventuali Gateway Follower gia' registrati e chiedi loro di ripubblicare Discovery (es. dopo riavvio Mosquitto!)
                 for (size_t i = 0; i < MAX_REMOTE_DEVICES; ++i) {
                     if (_followerTunnels[i].nodeId != 0 && _followerTunnels[i].cmdFilter[0] != '\0') {
                         sClusterMqtt.subscribe(_followerTunnels[i].cmdFilter);
                         if (_followerTunnels[i].availTopic[0] != '\0') {
                             sClusterMqtt.publish(_followerTunnels[i].availTopic, "online", true);
                         }
+                        PayloadTunnelMqttCmd re;
+                        memset(&re, 0, sizeof(re));
+                        strncpy(re.topic, "__REDISC__", sizeof(re.topic) - 1);
+                        TrustedNodeRecord* rec = ClusterStorage::findNode(_whitelist, _followerTunnels[i].nodeId);
+                        sendEncryptedPacket(PKT_TUNNEL_MQTT_CMD, _followerTunnels[i].nodeId,
+                                            KEY_SLOT_NODE_KEY, rec ? rec->nodeKey : nullptr,
+                                            &re, sizeof(re), DEFAULT_MAX_TTL, false);
                     }
                 }
 
@@ -1238,6 +1415,9 @@ void EspHaCluster::runLeaderMqttLoop() {
                         publishRemoteDeviceState(_remoteDevices[i]);
                     }
                 }
+            } else {
+                Serial.printf("[CLUSTER-MQTT] Connessione fallita a %s:%u (rc=%d), riprovo tra 5s.\n",
+                              _cfg.mqttHost, _cfg.mqttPort, sClusterMqtt.state());
             }
         }
         return;
@@ -1734,19 +1914,31 @@ void EspHaCluster::setBatteryStatus(uint8_t percent, uint16_t millivolts) {
 }
 
 bool EspHaCluster::discoverClusterChannelQuick() {
+    _discoverReplySeen = false;
     for (uint8_t ch = 1; ch <= 13; ++ch) {
         ClusterRadioHal::setChannel(ch);
         uint8_t dummy = 0;
-        sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, 1, false);
         uint32_t t0 = millis();
-        while ((millis() - t0) < 16UL) {
+        bool resent = false;
+        sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, 1, false);
+
+        // FIX: finestra 80ms (prima 16ms): il Leader risponde solo al passaggio successivo del suo loop,
+        // quindi la risposta arrivava quando il nodo era gia' passato al canale seguente.
+        while ((millis() - t0) < DISCOVER_DWELL_MS) {
             processIncomingFrames();
-            if (_rtcFast.wifiChannel == ch && _currentLeaderId != 0) {
+            if (_discoverReplySeen) {
+                Serial.printf("[CLUSTER] Cluster trovato sul canale %u (Leader %08lX)\n",
+                              _clusterChannel, static_cast<unsigned long>(_currentLeaderId));
                 return true;
+            }
+            if (!resent && (millis() - t0) >= (DISCOVER_DWELL_MS / 2)) {
+                resent = true;
+                sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, 1, false);
             }
             delay(1);
         }
     }
+    Serial.println("[CLUSTER] Sweep canali 1..13: nessun Leader/Gateway risponde.");
     return false;
 }
 
@@ -1901,6 +2093,17 @@ void EspHaCluster::registerCustomMqttTunnel(const char* cmdTopicFilter,
     _localRediscoverCb = onHaReconnectCb;
 }
 
+void EspHaCluster::sendTunnelAck(uint32_t dstNodeId) {
+    PayloadEntityCommand ackPkt;
+    memset(&ackPkt, 0, sizeof(ackPkt));
+    ackPkt.unixEpochUtc = getClusterUnixEpoch();
+    TrustedNodeRecord* rec = ClusterStorage::findNode(_whitelist, dstNodeId);
+    const uint8_t* replyKey = (rec && !rec->revoked) ? rec->nodeKey : _installKey;
+    sendEncryptedPacket(PKT_ACK_MAILBOX, dstNodeId,
+                        (rec && !rec->revoked) ? KEY_SLOT_NODE_KEY : KEY_SLOT_INSTALL,
+                        replyKey, &ackPkt, sizeof(ackPkt), DEFAULT_MAX_TTL, false);
+}
+
 bool EspHaCluster::publishCustomMqtt(const char* topic, const char* payload, bool retained) {
     if (!topic || !payload) return false;
 
@@ -1910,7 +2113,7 @@ bool EspHaCluster::publishCustomMqtt(const char* topic, const char* payload, boo
         return sClusterMqtt.publish(topic, payload, retained);
     }
 
-    // Caso 2: Siamo un Gateway FOLLOWER -> tunnel cifrato e frammentato via ESP-NOW verso il Leader!
+    // Caso 2: Siamo un Gateway FOLLOWER -> tunnel cifrato, frammentato con ACK End-to-End + Retry automatico!
     if (_gwState != GW_STATE_FOLLOWER || !_currentLeaderMqttUp) {
         return false;
     }
@@ -1921,36 +2124,75 @@ bool EspHaCluster::publishCustomMqtt(const char* topic, const char* payload, boo
     uint8_t totalChunks = static_cast<uint8_t>((totalLen == 0) ? 1 : ((totalLen + TUNNEL_CHUNK_DATA_MAX - 1) / TUNNEL_CHUNK_DATA_MAX));
     if (totalChunks > 8) return false;
 
+    // Usa NODE_ID_LEADER cosi' i ripetitori Follower intermedi (es. Presa) rilanciano sempre in Multi-Hop
+    // verso il vero Leader attivo anche subito dopo uno step-down!
+    uint32_t targetLeader = NODE_ID_LEADER;
+    // Usa lo STESSO transferId su tutti i tentativi di retry: cosi' i chunk gia' arrivati al Leader
+    // restano salvati nello slot di riassemblaggio e basta ricevere solo l'eventuale chunk mancante!
     uint16_t tid = _nextTunnelTransferId++;
     if (_nextTunnelTransferId == 0) _nextTunnelTransferId = 1;
 
-    for (uint8_t c = 0; c < totalChunks; ++c) {
-        PayloadTunnelMqttPub pkt;
-        memset(&pkt, 0, sizeof(pkt));
-        pkt.transferId  = tid;
-        pkt.chunkIndex  = c;
-        pkt.totalChunks = totalChunks;
-        pkt.retained    = retained ? 1 : 0;
-        if (c == 0) {
-            strncpy(pkt.topic, topic, sizeof(pkt.topic) - 1);
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        _ackReceivedFlag = false;
+
+        bool txOk = true;
+        for (uint8_t c = 0; c < totalChunks; ++c) {
+            PayloadTunnelMqttPub pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.transferId  = tid;
+            pkt.chunkIndex  = c;
+            pkt.totalChunks = totalChunks;
+            pkt.retained    = retained ? 1 : 0;
+            if (c == 0) {
+                strncpy(pkt.topic, topic, sizeof(pkt.topic) - 1);
+            }
+
+            size_t offset = static_cast<size_t>(c) * TUNNEL_CHUNK_DATA_MAX;
+            size_t rem    = (totalLen > offset) ? (totalLen - offset) : 0;
+            uint8_t dLen  = static_cast<uint8_t>((rem > TUNNEL_CHUNK_DATA_MAX) ? TUNNEL_CHUNK_DATA_MAX : rem);
+            pkt.dataLen   = dLen;
+            if (dLen > 0) {
+                memcpy(pkt.data, payload + offset, dLen);
+            }
+
+            bool isLastChunk = (c + 1 == totalChunks);
+            size_t wireLen = sizeof(PayloadTunnelMqttPub) - sizeof(pkt.data) + dLen;
+            if (!sendEncryptedPacket(PKT_TUNNEL_MQTT_PUB, targetLeader, KEY_SLOT_NODE_KEY, nullptr,
+                                     &pkt, static_cast<uint8_t>(wireLen), DEFAULT_MAX_TTL, isLastChunk)) {
+                txOk = false;
+                break;
+            }
+            if (!isLastChunk) {
+                for (uint8_t w = 0; w < 10; ++w) {
+                    delay(1);
+                    processIncomingFrames();
+                    if (_ackReceivedFlag) {
+                        _leaderTunnelAckSeen = true;
+                        return true; // Slot completato in anticipo durante un retry cumulativo!
+                    }
+                }
+            }
         }
 
-        size_t offset = static_cast<size_t>(c) * TUNNEL_CHUNK_DATA_MAX;
-        size_t rem    = (totalLen > offset) ? (totalLen - offset) : 0;
-        uint8_t dLen  = static_cast<uint8_t>((rem > TUNNEL_CHUNK_DATA_MAX) ? TUNNEL_CHUNK_DATA_MAX : rem);
-        pkt.dataLen   = dLen;
-        if (dLen > 0) {
-            memcpy(pkt.data, payload + offset, dLen);
+        if (txOk) {
+            uint32_t waitStart = millis();
+            while ((millis() - waitStart) < 48UL) {
+                processIncomingFrames();
+                if (_ackReceivedFlag) {
+                    _leaderTunnelAckSeen = true;
+                    return true;
+                }
+                delay(1);
+            }
         }
+        // Se il Leader non supporta ancora gli ACK del tunnel (firmware vecchio), non triplicare i messaggi di Discovery
+        if (!_leaderTunnelAckSeen && retained && totalChunks > 3) {
+            return txOk;
+        }
+    }
 
-        size_t wireLen = sizeof(PayloadTunnelMqttPub) - sizeof(pkt.data) + dLen;
-        if (!sendEncryptedPacket(PKT_TUNNEL_MQTT_PUB, NODE_ID_LEADER, KEY_SLOT_NODE_KEY, nullptr,
-                                 &pkt, static_cast<uint8_t>(wireLen), DEFAULT_MAX_TTL, false)) {
-            return false;
-        }
-        if (totalChunks > 1) {
-            delay(3); // Pacing leggero di 3ms tra i chunk per garantire zero perdite nel buffer RX del Leader
-        }
+    if (_leaderTunnelAckSeen) {
+        _peerLinkQualityPct = (_peerLinkQualityPct > 20) ? (_peerLinkQualityPct - 20) : 0;
     }
     return true;
 }

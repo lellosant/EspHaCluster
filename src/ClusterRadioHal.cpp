@@ -19,14 +19,14 @@ namespace esphacluster {
 static const uint8_t BCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 #if defined(ESP32)
-static const size_t RX_RING_SIZE = 16;
+static const size_t RX_RING_SIZE = 24;
 static portMUX_TYPE sRxMux = portMUX_INITIALIZER_UNLOCKED;
 #define ENTER_RX_CRIT() portENTER_CRITICAL_ISR(&sRxMux)
 #define EXIT_RX_CRIT()  portEXIT_CRITICAL_ISR(&sRxMux)
 #define ENTER_RX_TASK() portENTER_CRITICAL(&sRxMux)
 #define EXIT_RX_TASK()  portEXIT_CRITICAL(&sRxMux)
 #else
-static const size_t RX_RING_SIZE = 8;
+static const size_t RX_RING_SIZE = 16;
 #define ENTER_RX_CRIT() noInterrupts()
 #define EXIT_RX_CRIT()  interrupts()
 #define ENTER_RX_TASK() noInterrupts()
@@ -102,16 +102,38 @@ static bool ensureBroadcastPeer() {
 #endif
 }
 
+#if defined(ESP8266)
+static void esp8266EnableEspNowRxAp(uint8_t channel) {
+    if (channel < 1 || channel > 13) channel = 1;
+    // Su ESP8266 NonOS SDK, in puro WIFI_STA non associato a un AP, il filtro RX baseband
+    // non mantiene aperto l'ascolto dei frame broadcast ESP-NOW (FF:FF:FF:FF:FF:FF).
+    // Un SoftAP nascosto con 0 client massimi sul canale desiderato tiene l'RX sempre attivo!
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("ehc_rx", "12345678", channel, true, 0);
+    wifi_set_channel(channel);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+}
+#endif
+
 bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
     WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);
+#if defined(ESP8266)
+    // Evita che l'SDK si riconnetta da solo a un vecchio SSID salvato (bloccherebbe il canale ESP-NOW)
+    WiFi.disconnect(false);
+    esp8266EnableEspNowRxAp(sCurrentChannel);
+#else
+    WiFi.mode(WIFI_STA);
+#endif
 
 #if defined(ESP32)
     if (maxTxPower) {
         WiFi.setTxPower(WIFI_POWER_19_5dBm);
     }
-    esp_wifi_set_ps(enableModemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+    (void)enableModemSleep;
+    // FIX CRITICO ESP32: un Gateway/Follower ESP-NOW NON associato a un AP non ha beacon DTIM:
+    // se WIFI_PS_MIN_MODEM e' attivo, la radio spegne l'RX e perde comandi, probe e heartbeat ESP-NOW!
+    esp_wifi_set_ps(WIFI_PS_NONE);
 
     if (sEspNowReady) {
         esp_now_deinit();
@@ -164,7 +186,21 @@ bool ClusterRadioHal::setChannel(uint8_t channel) {
     esp_wifi_set_promiscuous(false);
     return (err == ESP_OK);
 #elif defined(ESP8266)
-    return wifi_set_channel(channel);
+    if ((WiFi.getMode() & WIFI_AP) != 0) {
+        struct softap_config apCfg;
+        if (wifi_softap_get_config(&apCfg) && apCfg.channel != channel) {
+            apCfg.channel = channel;
+            wifi_softap_set_config_current(&apCfg);
+        }
+    }
+    bool ok = wifi_set_channel(channel);
+    // FIX: su ESP8266 il peer broadcast e' creato con il canale del momento (es. 1) e le trasmissioni
+    // usano il canale del peer: va riallineato ad ogni cambio canale, altrimenti i probe di Discovery
+    // partono sempre sul canale iniziale!
+    if (sEspNowReady && esp_now_is_peer_exist(const_cast<uint8_t*>(BCAST_MAC))) {
+        esp_now_set_peer_channel(const_cast<uint8_t*>(BCAST_MAC), channel);
+    }
+    return ok;
 #endif
 }
 
@@ -246,16 +282,21 @@ bool ClusterRadioHal::measureRouterSignal(const char* routerSsid, bool isConnect
                                           int8_t& outRssi, uint8_t& outChannel, uint8_t restoreChannelAfterScan) {
     if (!routerSsid || routerSsid[0] == '\0') return false;
 
-    if (isConnectedAsLeader && WiFi.status() == WL_CONNECTED) {
-        outRssi    = static_cast<int8_t>(WiFi.RSSI());
-        outChannel = static_cast<uint8_t>(WiFi.channel());
-        sCurrentChannel = outChannel;
-        return true;
+    if (isConnectedAsLeader) {
+        if (WiFi.status() == WL_CONNECTED) {
+            outRssi    = static_cast<int8_t>(WiFi.RSSI());
+            outChannel = static_cast<uint8_t>(WiFi.channel());
+            sCurrentChannel = outChannel;
+            return true;
+        }
+        // FIX: mentre il Leader sta eseguendo l'handshake Wi-Fi/DHCP, NON lanciare WiFi.scanNetworks():
+        // su ESP8266 una scansione interrompe WiFi.begin() impedendo di collegarsi al router!
+        return false;
     }
 
     // Scansione mirata sul singolo SSID SENZA associarsi al Router!
 #if defined(ESP32)
-    int16_t n = WiFi.scanNetworks(false, false, false, 110, 0, routerSsid);
+    int16_t n = WiFi.scanNetworks(false, false, false, 240, 0, routerSsid);
 #elif defined(ESP8266)
     int8_t n = WiFi.scanNetworks(false, false, 0, reinterpret_cast<uint8_t*>(const_cast<char*>(routerSsid)));
 #endif
@@ -291,6 +332,13 @@ bool ClusterRadioHal::measureRouterSignal(const char* routerSsid, bool isConnect
 
 void ClusterRadioHal::connectToRouter(const char* ssid, const char* password, const char* hostname,
                                       bool maxTxPower, bool enableModemSleep) {
+#if defined(ESP8266)
+    // Da Leader ci associamo al router: spegniamo il SoftAP nascosto usato in modalita' Follower
+    if ((WiFi.getMode() & WIFI_AP) != 0) {
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+    }
+#endif
     if (hostname && hostname[0] != '\0') {
         WiFi.setHostname(hostname);
     }
@@ -310,6 +358,28 @@ void ClusterRadioHal::disconnectFromRouterKeepEspNow(uint8_t keepChannel) {
     WiFi.setAutoReconnect(false);
     // wifioff = false mantiene accesa la radio 802.11 per ESP-NOW staccandosi dall'Access Point!
     WiFi.disconnect(false);
+#if defined(ESP32)
+    delay(45);
+    WiFi.mode(WIFI_STA);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#elif defined(ESP8266)
+    // FIX: su ESP8266 WiFi.disconnect(false) (soprattutto se chiamato mentre WiFi.begin() sta ancora
+    // cercando l'AP) fa intervenire in modo asincrono il driver NonOS e in puro WIFI_STA disconnesso
+    // il baseband non riceve i broadcast ESP-NOW. Riattiviamo WIFI_AP_STA nascosto sul canale!
+    delay(25);
+    uint8_t ch = (keepChannel >= 1 && keepChannel <= 13) ? keepChannel : sCurrentChannel;
+    sCurrentChannel = ch;
+    esp8266EnableEspNowRxAp(ch);
+    if (sEspNowReady) {
+        esp_now_deinit();
+        sEspNowReady = false;
+    }
+    if (esp_now_init() == 0) {
+        esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
+        esp_now_register_recv_cb(onEsp8266Recv);
+        sEspNowReady = true;
+    }
+#endif
     if (keepChannel >= 1 && keepChannel <= 13) {
         setChannel(keepChannel);
     }

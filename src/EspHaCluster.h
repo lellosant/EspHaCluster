@@ -84,8 +84,9 @@ public:
     uint32_t             getActiveLeaderId() const   { return _currentLeaderId; }
     const char*          getActiveLeaderName() const { return _currentLeaderName; }
     uint16_t             getLocalLeaderScore() const { return _localScore; }
-    int8_t               getRouterRssiEma() const    { return _routerRssiEma; }
-    uint8_t              getRadioChannel() const     { return _clusterChannel; }
+    int8_t               getRouterRssiEma() const       { return _routerRssiEma; }
+    uint8_t              getPeerLinkQualityPct() const  { return _peerLinkQualityPct; }
+    uint8_t              getRadioChannel() const        { return _clusterChannel; }
     bool                 isPaired() const;
 
     // Restituisce true se il nodo puo' comunicare con Home Assistant
@@ -270,6 +271,20 @@ private:
     uint32_t              _lastTunnelRegTxMs;
     bool                  _needFollowerRediscover;
 
+    // Discovery canale cluster
+    volatile bool         _discoverReplySeen;
+    uint8_t               _discoverySweepFails;
+
+    // Qualita' link ESP-NOW verso Peer Leader & Adaptive Zone Leader (Wi-Fi diretto se Peer lontano)
+    uint8_t               _peerLinkQualityPct;
+    uint32_t              _lastPeerQualityTickMs;
+    uint32_t              _zoneLeaderHoldUntilMs;
+    uint32_t              _otherLeaderId;
+    uint32_t              _otherLeaderLastHbMs;
+    uint8_t               _otherLeaderCleanStreak;
+    bool                  _leaderTunnelAckSeen;
+    uint8_t               _fastTunnelRegLeft;
+
     // Tabelle gestite dal Leader / Relay
     DedupEntry            _dedupCache[DEDUP_CACHE_SIZE];
     size_t                _dedupIdx;
@@ -304,6 +319,7 @@ private:
     bool     discoverClusterChannelQuick();
     bool     performLocalOneShotNtp(uint32_t& outEpochUtc, uint32_t timeoutMs);
     void     deriveDeterministicGatewayKey(uint32_t nodeId, uint8_t outKey[KEY_LEN]) const;
+    void     sendTunnelAck(uint32_t dstNodeId);
 };
 
 } // namespace esphacluster

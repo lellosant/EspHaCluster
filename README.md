@@ -47,8 +47,8 @@ Deploying large fleets of Espressif microcontrollers (`ESP32`, `ESP32-C3`, `ESP3
 
 **`EspHaCluster`** implements a deterministic, zero-extra-hardware Layer-2 clustering protocol on top of raw `802.11` ESP-NOW frames:
 
-- **Single Router Association**: Across an arbitrary number of mains-powered gateways, **strictly one elected Leader** associates with the Wi-Fi router and Home Assistant MQTT broker at any given time.
-- **Automatic ~4-Second Failover**: Standby gateways remain unassociated from the Wi-Fi Access Point (`0` router load) while continuously auditing the Leader. Upon power loss, RF degradation, or MQTT outage, the **second highest-scoring gateway** assumes leadership within `~4 seconds`.
+- **Adaptive Zone Leader (Smart Wi-Fi vs. ESP-NOW Routing)**: Gateways in the same RF zone (`Peer Link Quality ≥ 75%`, direct 1-hop) consolidate onto **strictly one elected Leader** (`0` redundant router load). Conversely, if two gateways are separated by thick walls or long outdoor spans (`Peer Link Quality < 50%` or Multi-Hop) while enjoying strong local Wi-Fi (`RSSI ≥ -80 dBm`), each automatically operates as an independent **Zone Leader** on direct Wi-Fi + MQTT (with a 10-minute anti-flapping hold) while serving nearby battery/air-gapped nodes.
+- **Resilient Long-Range Failover**: Standby gateways remain unassociated from the Wi-Fi Access Point (`0` router load) while continuously auditing their Zone Leader (`10 s` loss-tolerant heartbeat window, `45 s` Leader Wi-Fi/MQTT grace window, and ESP8266 hidden-AP baseband RX keep-alive).
 - **Air-Gapped Multi-Hop Extenders**: Gateways deployed far beyond Wi-Fi coverage (`wifiSsid = ""`) automatically lock onto the cluster's radio channel, relay multi-hop traffic up to 3 hops, and expose local actuators/sensors to Home Assistant.
 - **Multi-Year Battery Autonomy**: Deep-sleep leaf nodes complete full encrypted telemetry transmission and bidirectional command retrieval in **`18–28 ms`**, achieving **2.5–3+ years** on a single `1500 mAh LiFePO4` cell.
 
@@ -106,20 +106,27 @@ $$S = \text{clamp}\Big( (\text{RSSI}_{\text{EMA}} + 100) \times 8 - (\sigma_{\te
 
 Gateways configured without Wi-Fi credentials (`wifiSsid = ""`) assign $S = 0$ permanently and never enter `CANDIDATE` or `LEADER` states.
 
-### 2. Failover State Machine & Split-Brain Prevention
+### 2. Failover State Machine, Adaptive Zone Leader & Split-Brain Prevention
 
 ```mermaid
 stateDiagram-v2
     [*] --> DISCOVERY: Boot / Targeted SSID Probe
-    DISCOVERY --> FOLLOWER: Valid Leader Heartbeat Rx
-    DISCOVERY --> CANDIDATE: Silence > 2.3s + Jitter (Wi-Fi Gateways Only)
+    DISCOVERY --> FOLLOWER: Nearby Leader Heartbeat Rx (1-Hop)
+    DISCOVERY --> CANDIDATE: Silence > 2.6s + Jitter (or Peer Multi-Hop & Local Wi-Fi >= -80 dBm)
 
-    CANDIDATE --> LEADER: Highest Score in 480ms Window
-    CANDIDATE --> FOLLOWER: Higher Claim / Heartbeat Rx
+    CANDIDATE --> LEADER: Highest Score in 600ms Window
+    CANDIDATE --> FOLLOWER: Higher Nearby Leader / Claim Rx
 
-    FOLLOWER --> CANDIDATE: Leader Timeout (3.6s)\nor Local Score > Leader + 65
-    LEADER --> FOLLOWER: Higher-Score Leader Detected\n(Immediate STA Disconnect)
+    FOLLOWER --> CANDIDATE: Leader Timeout (10s)\nor Local Score > Leader + 65
+    FOLLOWER --> LEADER: Peer Link Quality < 50% & Local Wi-Fi >= -80 dBm\n(Promote to Autonomous Zone Leader - 10m Hold)
+    LEADER --> FOLLOWER: Higher-Score Nearby Leader (6 Clean 1Hz HBs)\n(Immediate STA Disconnect)
 ```
+
+- **Continuous Peer Link Quality (`getPeerLinkQualityPct()`, `0..100%`)**: Computed in real time from 1 Hz heartbeat inter-arrival continuity, Multi-Hop distance, and end-to-end tunnel ACK delivery.
+- **Symbolic `NODE_ID_LEADER` Multi-Hop Routing & Sticky Zone Lock**: Followers lock onto their nearest healthy Leader (ignoring distant stray heartbeats while instantly adopting a newly elected Leader after a step-down) and address `PKT_TUNNEL_SUB_REG` / `PKT_TUNNEL_MQTT_PUB` to `NODE_ID_LEADER`, allowing intermediate Follower repeaters to transparently relay traffic across up to 3 hops.
+- **Cross-Platform Baseband RX Keep-Alive**:
+  - **ESP8266 (NonOS SDK)**: Unassociated Follower gateways automatically anchor a hidden, 0-client `WIFI_AP_STA` interface to the cluster channel (`WIFI_NONE_SLEEP`) so hardware MAC filtering never drops broadcast ESP-NOW frames, switching cleanly to pure `WIFI_STA` when elected Leader.
+  - **ESP32 / ESP32-C3 / ESP32-S3**: Enforces `WIFI_PS_NONE` across unassociated Follower and active Leader states so asynchronous ESP-NOW frames are never missed between DTIM intervals, with handshake-safe SSID probing that never interrupts `WiFi.begin()`.
 
 ### 3. Wire Format & End-to-End RFC 8439 Security
 
@@ -149,7 +156,8 @@ Every packet fits strictly within the **250-byte ESP-NOW v1 MTU** for bit-exact 
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **Startup Self-Verification**: `ClusterCrypto::selfTestRfc8439()` validates the internal `ChaCha20-Poly1305` engine against the normative **IETF RFC 8439 §2.8.2** test vector before enabling the radio interface.
+- **Startup Self-Verification & Self-Healing Keys**: `ClusterCrypto::selfTestRfc8439()` validates the internal `ChaCha20-Poly1305` engine against the normative **IETF RFC 8439 §2.8.2** test vector before enabling the radio interface. Auto-trusted gateways automatically re-derive and self-heal their NVS/LittleFS `NODE_KEY` whenever `networkId` or `installPassphrase` is updated.
+- **RFC 6479 32-Packet Sliding-Window Anti-Replay**: Each peer record maintains a monotonic `(bootCount, lastSeqNonce, replayBitmap)` 32-packet sliding window (incrementing `bootCount` on all non-Deep-Sleep resets via `esp_reset_reason()` / `rst_info`). Out-of-order chunks arriving via parallel direct and Multi-Hop paths are accepted seamlessly while duplicate or replayed frames are deterministically rejected.
 - **Zero-Trust Multi-Hop Relaying**: The 20-byte `FrameHeader` is authenticated as Associated Data (AAD) with `TTL` and `hopCount` masked to zero. Intermediate range-extender gateways decrement `TTL` and forward encrypted frames **without decrypting the payload or holding the leaf sensor's private 256-bit `NODE_KEY`**.
 
 ### 4. RTC-Cached Deep Sleep & Piggybacked ACK Mailbox
@@ -316,9 +324,14 @@ void setup() {
 void loop() {}
 ```
 
-### D. Transparent Chunked MQTT & Remote NTP Tunnel
+### D. Transparent Chunked MQTT & Remote NTP Tunnel (with Cumulative Retry & Auto-Rediscovery)
 
-Migrate complex multi-entity MQTT applications without rewriting JSON schemas. Payloads up to `1,150 bytes` are automatically segmented, encrypted, reassembled by the active Leader, and published to the broker; Follower gateways can even query **one-shot NTP UTC time over ESP-NOW** (`requestClusterNtpEpoch()`) while completely disconnected from the Wi-Fi router. See [`examples/04_Advanced_CustomMqttTunnel`](examples/04_Advanced_CustomMqttTunnel/04_Advanced_CustomMqttTunnel.ino).
+Migrate complex multi-entity MQTT applications (thermostats, coop/gate controllers, smart sockets) without rewriting JSON schemas:
+
+- **Cumulative Multi-Chunk Reassembly + End-to-End AEAD ACK**: Payloads up to `1,086 bytes` (up to 8 encrypted `144-byte` chunks) are segmented, paced with live RX draining, and reassembled by the Leader. Retransmissions (up to 3 attempts) preserve the same `transferId` so any single missing chunk completes the existing reassembly slot on the Leader and exits immediately upon receiving the encrypted `PKT_ACK_MAILBOX` confirmation.
+- **Automatic Broker & Home Assistant Recovery**: Both Home Assistant birth messages (`homeassistant/status = online`) **and** Mosquitto broker restarts (`mqttConnected: 0 → 1` / `__REDISC__` broadcast) automatically trigger all Leader and Follower nodes to re-register subscriptions and re-publish Auto-Discovery + live state within ~1 second.
+- **Topic Length Best Practice (`≤ 55 bytes`)**: `PayloadTunnelMqttPub::topic` carries 55 characters + `NUL` inside chunk 0 to fit within the 250-byte ESP-NOW v1 MTU. Keep Home Assistant discovery topics compact (e.g. `homeassistant/switch/pg/faro/config`) while preserving full `uniq_id` values inside the JSON payload.
+- **Mediated One-Shot NTP**: Follower gateways can query **one-shot NTP UTC time over ESP-NOW** (`requestClusterNtpEpoch()`) while completely disconnected from the Wi-Fi router. See [`examples/04_Advanced_CustomMqttTunnel`](examples/04_Advanced_CustomMqttTunnel/04_Advanced_CustomMqttTunnel.ino).
 
 ---
 
@@ -346,6 +359,7 @@ Upon MQTT connection, the active Leader automatically provisions a supervisor de
 | `void loop()` | Gateway | Non-blocking RX processor, Multi-Hop router, Election FSM, and Leader MQTT client loop. |
 | `bool isLeader() const` | Gateway | Returns `true` if this node currently holds the single Wi-Fi STA / MQTT lease. |
 | `bool isHaReachable() const` | Gateway | Returns `true` if MQTT is active locally (Leader) or via an active upstream Leader (Follower). |
+| `uint8_t getPeerLinkQualityPct() const` | Gateway | Returns real-time ESP-NOW link quality (`0..100%`) toward the tracked Peer Leader. |
 | `uint8_t addSensor / addBinarySensor(...)` | All | Registers auto-discovered telemetry entities. |
 | `uint8_t addSwitch / addNumber / addButton(...)` | All | Registers bidirectional entities with command callbacks and automatic Deep-Sleep Mailbox queuing. |
 | `void setBatteryStatus(uint8_t pct, uint16_t mv)` | Leaf | Exposes diagnostic battery percentage and voltage attributes to Home Assistant. |
