@@ -48,6 +48,7 @@ struct ClusterConfig {
     const char* wifiPassword           = "";
     const char* wifiHostname           = "esp-ha-gateway";
     bool        maxTxPower             = true;
+    bool        adaptiveTxPower        = true; // Adatta dinamicamente la potenza TX (8.5..20.5 dBm) in base a RSSI Wi-Fi o qualita' link ESP-NOW
     bool        enableModemSleep       = true;
 
     // Configurazione Broker MQTT Home Assistant (connesso SOLO dal Gateway Leader eletto!)
@@ -87,6 +88,7 @@ public:
     int8_t               getRouterRssiEma() const       { return _routerRssiEma; }
     uint8_t              getPeerLinkQualityPct() const  { return _peerLinkQualityPct; }
     uint8_t              getRadioChannel() const        { return _clusterChannel; }
+    float                getCurrentTxPowerDbm() const   { return ClusterRadioHal::getCurrentTxPowerDbm(); }
     bool                 isPaired() const;
 
     // Restituisce true se il nodo puo' comunicare con Home Assistant
@@ -149,13 +151,15 @@ public:
     void _handleRawMqttCallback(char* topic, uint8_t* payload, unsigned int length);
 
 private:
+#if defined(ESP32)
     static const size_t MAX_LOCAL_ENTITIES = 16;
     static const size_t DEDUP_CACHE_SIZE   = 40;
-#if defined(ESP32)
     static const size_t MAX_REMOTE_DEVICES = 16;
     static const size_t MAX_TUNNEL_SLOTS   = 3;
     static const size_t MAX_MAILBOX_ITEMS  = 16;
 #else
+    static const size_t MAX_LOCAL_ENTITIES = 8;
+    static const size_t DEDUP_CACHE_SIZE   = 24;
     static const size_t MAX_REMOTE_DEVICES = 6;
     static const size_t MAX_TUNNEL_SLOTS   = 1;
     static const size_t MAX_MAILBOX_ITEMS  = 6;
@@ -284,6 +288,10 @@ private:
     uint8_t               _otherLeaderCleanStreak;
     bool                  _leaderTunnelAckSeen;
     uint8_t               _fastTunnelRegLeft;
+    bool                  _pendingLeaderRediscover;
+    float                 _followerTxDbm;
+    uint8_t               _followerLastHopCount;
+    uint32_t              _lastAdaptiveTxEvalMs;
 
     // Tabelle gestite dal Leader / Relay
     DedupEntry            _dedupCache[DEDUP_CACHE_SIZE];
@@ -320,6 +328,7 @@ private:
     bool     performLocalOneShotNtp(uint32_t& outEpochUtc, uint32_t timeoutMs);
     void     deriveDeterministicGatewayKey(uint32_t nodeId, uint8_t outKey[KEY_LEN]) const;
     void     sendTunnelAck(uint32_t dstNodeId);
+    void     updateAdaptiveTxPower();
 };
 
 } // namespace esphacluster

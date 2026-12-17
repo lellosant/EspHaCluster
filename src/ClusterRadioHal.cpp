@@ -26,7 +26,7 @@ static portMUX_TYPE sRxMux = portMUX_INITIALIZER_UNLOCKED;
 #define ENTER_RX_TASK() portENTER_CRITICAL(&sRxMux)
 #define EXIT_RX_TASK()  portEXIT_CRITICAL(&sRxMux)
 #else
-static const size_t RX_RING_SIZE = 16;
+static const size_t RX_RING_SIZE = 8;
 #define ENTER_RX_CRIT() noInterrupts()
 #define EXIT_RX_CRIT()  interrupts()
 #define ENTER_RX_TASK() noInterrupts()
@@ -38,6 +38,7 @@ static volatile size_t sRxHead = 0;
 static volatile size_t sRxTail = 0;
 static uint8_t sCurrentChannel = 1;
 static bool sEspNowReady = false;
+static float sCurrentTxDbm = -1.0f;
 
 static void pushRxFromCallback(const uint8_t* mac, const uint8_t* data, int len, int8_t rssi) {
     if (!mac || !data || len < static_cast<int>(sizeof(FrameHeader)) || len > static_cast<int>(ESPNOW_MAX_FRAME_LEN)) {
@@ -127,13 +128,12 @@ bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
 #endif
 
 #if defined(ESP32)
-    if (maxTxPower) {
-        WiFi.setTxPower(WIFI_POWER_19_5dBm);
-    }
     (void)enableModemSleep;
     // FIX CRITICO ESP32: un Gateway/Follower ESP-NOW NON associato a un AP non ha beacon DTIM:
     // se WIFI_PS_MIN_MODEM e' attivo, la radio spegne l'RX e perde comandi, probe e heartbeat ESP-NOW!
     esp_wifi_set_ps(WIFI_PS_NONE);
+    sCurrentTxDbm = -1.0f;
+    setTxPowerDbm(maxTxPower ? 17.0f : 13.0f);
 
     if (sEspNowReady) {
         esp_now_deinit();
@@ -147,10 +147,9 @@ bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
     return ensureBroadcastPeer();
 
 #elif defined(ESP8266)
-    if (maxTxPower) {
-        WiFi.setOutputPower(20.5f);
-    }
     WiFi.setSleepMode(enableModemSleep ? WIFI_MODEM_SLEEP : WIFI_NONE_SLEEP);
+    sCurrentTxDbm = -1.0f;
+    setTxPowerDbm(maxTxPower ? 17.0f : 13.5f);
 
     if (sEspNowReady) {
         esp_now_deinit();
@@ -164,6 +163,38 @@ bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
     sEspNowReady = true;
     return ensureBroadcastPeer();
 #endif
+}
+
+void ClusterRadioHal::setTxPowerDbm(float dbm) {
+#if defined(ESP32)
+    wifi_power_t lvl = WIFI_POWER_8_5dBm;
+    float eff = 8.5f;
+    if (dbm >= 19.2f)      { lvl = WIFI_POWER_19_5dBm; eff = 19.5f; }
+    else if (dbm >= 18.0f) { lvl = WIFI_POWER_18_5dBm; eff = 18.5f; }
+    else if (dbm >= 16.0f) { lvl = WIFI_POWER_17dBm;   eff = 17.0f; }
+    else if (dbm >= 14.0f) { lvl = WIFI_POWER_15dBm;   eff = 15.0f; }
+    else if (dbm >= 12.0f) { lvl = WIFI_POWER_13dBm;   eff = 13.0f; }
+    else if (dbm >= 10.0f) { lvl = WIFI_POWER_11dBm;   eff = 11.0f; }
+
+    if (sCurrentTxDbm < 0.0f || (eff - sCurrentTxDbm) >= 0.2f || (sCurrentTxDbm - eff) >= 0.2f) {
+        sCurrentTxDbm = eff;
+        WiFi.setTxPower(lvl);
+    }
+#elif defined(ESP8266)
+    if (dbm < 8.5f) dbm = 8.5f;
+    if (dbm > 20.5f) dbm = 20.5f;
+    float eff = static_cast<int>(dbm * 2.0f + 0.5f) * 0.5f;
+    if (sCurrentTxDbm < 0.0f || (eff - sCurrentTxDbm) >= 0.45f || (sCurrentTxDbm - eff) >= 0.45f) {
+        sCurrentTxDbm = eff;
+        WiFi.setOutputPower(eff);
+    }
+#else
+    sCurrentTxDbm = dbm;
+#endif
+}
+
+float ClusterRadioHal::getCurrentTxPowerDbm() {
+    return (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : 17.0f;
 }
 
 void ClusterRadioHal::getLocalMacAndId(uint8_t outMac[6], uint32_t& outNodeId) {
@@ -346,15 +377,17 @@ void ClusterRadioHal::connectToRouter(const char* ssid, const char* password, co
     WiFi.begin(ssid, password);
 
 #if defined(ESP32)
-    if (maxTxPower) WiFi.setTxPower(WIFI_POWER_19_5dBm);
     esp_wifi_set_ps(enableModemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
 #elif defined(ESP8266)
-    if (maxTxPower) WiFi.setOutputPower(20.5f);
     WiFi.setSleepMode(enableModemSleep ? WIFI_MODEM_SLEEP : WIFI_NONE_SLEEP);
 #endif
+    float targetTx = (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : (maxTxPower ? 17.0f : 13.5f);
+    sCurrentTxDbm = -1.0f;
+    setTxPowerDbm(targetTx);
 }
 
 void ClusterRadioHal::disconnectFromRouterKeepEspNow(uint8_t keepChannel) {
+    float preserveTx = (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : 17.0f;
     WiFi.setAutoReconnect(false);
     // wifioff = false mantiene accesa la radio 802.11 per ESP-NOW staccandosi dall'Access Point!
     WiFi.disconnect(false);
@@ -380,6 +413,8 @@ void ClusterRadioHal::disconnectFromRouterKeepEspNow(uint8_t keepChannel) {
         sEspNowReady = true;
     }
 #endif
+    sCurrentTxDbm = -1.0f;
+    setTxPowerDbm(preserveTx);
     if (keepChannel >= 1 && keepChannel <= 13) {
         setChannel(keepChannel);
     }

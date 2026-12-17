@@ -17,6 +17,10 @@ class ClusterRadioHal {
 public:
     static bool initRadio(bool maxTxPower, bool enableModemSleep);
 
+    // Imposta dinamicamente la potenza TX RF in dBm (es. 8.5 .. 20.5 dBm) senza ricalibrare inutilmente se invariata
+    static void setTxPowerDbm(float dbm);
+    static float getCurrentTxPowerDbm();
+
     // Restituisce il MAC STA a 6 byte e l'ID univoco a 32 bit del chip (ultimi 4 byte del MAC)
     static void getLocalMacAndId(uint8_t outMac[6], uint32_t& outNodeId);
 

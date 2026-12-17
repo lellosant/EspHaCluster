@@ -19,6 +19,11 @@ static WiFiClient      sClusterWifiClient;
 static PubSubClient    sClusterMqtt(sClusterWifiClient);
 static EspHaCluster*   sActiveInstance = nullptr;
 
+// Buffer statici condivisi per formattazione JSON MQTT (evitano >1.8 KB sullo stack da 4 KB dell'ESP8266!)
+static char            sMqttFmtTopic[140];
+static char            sMqttFmtPayload[768];
+static char            sMqttFmtExtra[320];
+
 static const uint32_t HEARTBEAT_INTERVAL_MS       = 1000UL;
 static const uint32_t LEADER_TIMEOUT_MS           = 10000UL;   // Tollera fino a 9 pacchetti ESP-NOW persi a lunga distanza
 static const uint32_t ELECTION_WINDOW_MS          = 600UL;
@@ -97,6 +102,10 @@ EspHaCluster::EspHaCluster()
       _otherLeaderCleanStreak(0),
       _leaderTunnelAckSeen(false),
       _fastTunnelRegLeft(3),
+      _pendingLeaderRediscover(false),
+      _followerTxDbm(16.5f),
+      _followerLastHopCount(0),
+      _lastAdaptiveTxEvalMs(0),
       _dedupIdx(0) {
     memset(_localMac, 0, sizeof(_localMac));
     memset(_currentLeaderName, 0, sizeof(_currentLeaderName));
@@ -187,12 +196,14 @@ bool EspHaCluster::begin(const ClusterConfig& cfg) {
 
         _gwState = GW_STATE_DISCOVERY;
         _stateEnteredMs = millis();
-        Serial.printf("[CLUSTER] Gateway '%s' [ID %08lX] avviato su Canale %u | RSSI Router: %d dBm | Score: %u\n",
+        updateAdaptiveTxPower();
+        Serial.printf("[CLUSTER] Gateway '%s' [ID %08lX] avviato su Canale %u | RSSI Router: %d dBm | Score: %u | TX: %.1f dBm\n",
                       _cfg.nodeName, static_cast<unsigned long>(_localNodeId),
-                      _clusterChannel, _routerRssiEma, _localScore);
+                      _clusterChannel, _routerRssiEma, _localScore, getCurrentTxPowerDbm());
     } else {
         // Nodo a Batteria (Leaf): usa subito il canale salvato in RTC RAM senza scansione Wi-Fi!
         _gwState = GW_STATE_LEAF_ONLY;
+        updateAdaptiveTxPower();
         if (_rtcFast.wifiChannel >= 1 && _rtcFast.wifiChannel <= 13) {
             _clusterChannel = _rtcFast.wifiChannel;
             ClusterRadioHal::setChannel(_clusterChannel);
@@ -264,10 +275,12 @@ void EspHaCluster::updateLocalLeaderScore() {
     // Penalita' instabilita' segnale (jitter)
     score -= static_cast<int>(_routerRssiJitter) * 12;
 
-    // Bonus se attualmente Leader con MQTT attivo (+100 salute + 50 isteresi anti-flapping)
+    // Bonus se attualmente Leader con MQTT attivo:
+    // Se il segnale Wi-Fi e' al limite della disconnessione (< -86 dBm), riduciamo il bonus isteresi
+    // cosi' qualsiasi altro Gateway con segnale migliore puo' subentrare senza ostacoli!
     if (_gwState == GW_STATE_LEADER) {
         if (sClusterMqtt.connected()) {
-            score += 150;
+            score += (_routerRssiEma >= -86) ? 150 : 35;
         } else if (_leaderMqttDownSinceMs != 0 && (millis() - _leaderMqttDownSinceMs) > LEADER_MQTT_FAIL_MAX_MS) {
             score -= 250; // Penalizza pesantemente il Leader che non riesce piu' a raggiungere HA!
         }
@@ -501,13 +514,16 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
     switch (static_cast<PacketType>(hdr.pktType)) {
 
         case PKT_DISCOVER_PROBE: {
-            if (_cfg.role == CLUSTER_ROLE_GATEWAY && (_gwState == GW_STATE_LEADER || _gwState == GW_STATE_FOLLOWER)) {
+            bool leaderAlive = (_gwState == GW_STATE_LEADER) ||
+                               (_gwState == GW_STATE_FOLLOWER && _currentLeaderId != 0 &&
+                                (millis() - _lastLeaderHbMs) < LEADER_TIMEOUT_MS);
+            if (_cfg.role == CLUSTER_ROLE_GATEWAY && leaderAlive) {
                 PayloadDiscoverReply rep;
                 rep.wifiChannel  = _clusterChannel;
                 rep.leaderNodeId = (_gwState == GW_STATE_LEADER) ? _localNodeId : _currentLeaderId;
                 rep.leaderScore  = (_gwState == GW_STATE_LEADER) ? _localScore : _currentLeaderScore;
                 sendEncryptedPacket(PKT_DISCOVER_REPLY, hdr.srcNodeId, KEY_SLOT_BROADCAST, nullptr,
-                                    &rep, sizeof(rep), 1, false);
+                                    &rep, sizeof(rep), DEFAULT_MAX_TTL, false);
             }
             break;
         }
@@ -522,8 +538,21 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                     ClusterStorage::saveRtcFastState(_rtcFast);
                     ClusterRadioHal::setChannel(_clusterChannel);
                 }
-                _currentLeaderId = rep.leaderNodeId;
-                _discoverReplySeen = true;
+                _currentLeaderId    = rep.leaderNodeId;
+                _currentLeaderScore = rep.leaderScore;
+                _discoverReplySeen  = true;
+
+                bool hasWifiCreds = (_cfg.wifiSsid != nullptr && _cfg.wifiSsid[0] != '\0' &&
+                                     _cfg.mqttHost != nullptr && _cfg.mqttHost[0] != '\0');
+                bool localWifiIsGood = (hasWifiCreds && _routerSignalValid && _routerRssiEma >= -80);
+
+                // Se siamo un Gateway in cerca del cluster e abbiamo trovato un Leader attivo migliore,
+                // agganciamoci SUBITO come FOLLOWER senza rischiare di eleggerci Leader con Score 10!
+                if (_cfg.role == CLUSTER_ROLE_GATEWAY && _gwState == GW_STATE_DISCOVERY &&
+                    rep.leaderNodeId != 0 && rep.leaderNodeId != _localNodeId &&
+                    (!localWifiIsGood || rep.leaderScore >= _localScore)) {
+                    stepDownToFollower(rep.leaderNodeId, rep.leaderScore, "ClusterLeader", rep.wifiChannel);
+                }
             }
             break;
         }
@@ -591,6 +620,7 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                 }
 
                 bool leaderChanged = (_currentLeaderId != hdr.srcNodeId);
+                _followerLastHopCount = hdr.hopCount;
                 uint32_t dt = (_lastLeaderHbMs != 0 && nowMs > _lastLeaderHbMs && !leaderChanged)
                                   ? (nowMs - _lastLeaderHbMs)
                                   : 1000UL;
@@ -664,7 +694,7 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
                     if (!(hdr.hopCount > 0 && localWifiIsGood)) {
                         stepDownToFollower(hdr.srcNodeId, claim.leaderScore, claim.leaderName, claim.wifiChannel);
                     }
-                } else if (_gwState == GW_STATE_LEADER && (!localWifiIsGood || !sClusterMqtt.connected()) && hdr.hopCount == 0) {
+                } else if (_gwState == GW_STATE_LEADER && (!localWifiIsGood || !sClusterMqtt.connected())) {
                     stepDownToFollower(hdr.srcNodeId, claim.leaderScore, claim.leaderName, claim.wifiChannel);
                 }
             } else if (_gwState == GW_STATE_LEADER) {
@@ -997,7 +1027,9 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
             fwd.payload[sizeof(fwd.payload) - 1] = '\0';
 
             if (strcmp(fwd.topic, "__REDISC__") == 0) {
-                if (_localRediscoverCb) _localRediscoverCb();
+                // Differisci la callback al ciclo top-level per non saturare lo stack da 4 KB di ESP8266!
+                _needFollowerRediscover = true;
+                _lastTunnelRegTxMs = 0;
             } else if (_localTunnelCmdCb) {
                 _localTunnelCmdCb(fwd.topic, fwd.payload);
             }
@@ -1049,6 +1081,99 @@ void EspHaCluster::handleDecodedPacket(const FrameHeader& hdr, const uint8_t* pl
     }
 }
 
+void EspHaCluster::updateAdaptiveTxPower() {
+    if (!_cfg.maxTxPower) {
+        ClusterRadioHal::setTxPowerDbm(13.5f);
+        return;
+    }
+    if (!_cfg.adaptiveTxPower) {
+        ClusterRadioHal::setTxPowerDbm(20.5f);
+        return;
+    }
+
+    auto rssiToTxDbm = [](int8_t rssi) -> float {
+        if (rssi >= -55) return 9.5f;
+        if (rssi >= -65) return 12.5f;
+        if (rssi >= -73) return 15.5f;
+        if (rssi >= -81) return 18.0f;
+        return 20.5f;
+    };
+
+    uint32_t now = millis();
+
+    switch (_gwState) {
+        case GW_STATE_LEADER: {
+            if (!ClusterRadioHal::isRouterConnected()) {
+                // In fase iniziale di associazione evita il picco da 420 mA; alza a 20.5 dBm solo se stenta >15s
+                float assocDbm = ((now - _stateEnteredMs) < 15000UL) ? 17.0f : 20.5f;
+                ClusterRadioHal::setTxPowerDbm(assocDbm);
+                return;
+            }
+
+            float targetDbm = rssiToTxDbm(_routerRssiEma);
+
+            // Se questo Leader fa anche da ponte attivo per nodi/Follower ESP-NOW visti negli ultimi 10 minuti,
+            // garantisci un margine minimo verso i nodi del cluster
+            bool hasActiveFollowers = false;
+            int8_t weakestPeerRssi = 0;
+            for (size_t i = 0; i < MAX_REMOTE_DEVICES; ++i) {
+                if (_followerTunnels[i].nodeId != 0 && (now - _followerTunnels[i].lastSeenMs) < 600000UL) {
+                    hasActiveFollowers = true;
+                }
+                if (_remoteDevices[i].nodeId != 0 && (now - _remoteDevices[i].lastSeenMs) < 600000UL) {
+                    hasActiveFollowers = true;
+                    if (weakestPeerRssi == 0 || _remoteDevices[i].lastRssi < weakestPeerRssi) {
+                        weakestPeerRssi = _remoteDevices[i].lastRssi;
+                    }
+                }
+            }
+            if (hasActiveFollowers) {
+                float peerFloor = LOCAL_IS_ESP32 && weakestPeerRssi < 0
+                                      ? rssiToTxDbm(weakestPeerRssi)
+                                      : 15.0f;
+                if (peerFloor < 14.0f) peerFloor = 14.0f;
+                if (targetDbm < peerFloor) targetDbm = peerFloor;
+            }
+
+            ClusterRadioHal::setTxPowerDbm(targetDbm);
+            break;
+        }
+
+        case GW_STATE_FOLLOWER: {
+            if (_followerLastHopCount > 0 || _peerLinkQualityPct < 55) {
+                _followerTxDbm = 20.5f;
+            } else if (_peerLinkQualityPct < 75 && _followerTxDbm < 17.5f) {
+                _followerTxDbm = 17.5f;
+            } else if (_peerLinkQualityPct < 88 && _followerTxDbm < 14.5f) {
+                _followerTxDbm = 14.5f;
+            } else if (_followerLastHopCount == 0 && _peerLinkQualityPct >= 92 &&
+                       (now - _lastAdaptiveTxEvalMs) >= 20000UL) {
+                _lastAdaptiveTxEvalMs = now;
+                if (_followerTxDbm > 10.5f) {
+                    _followerTxDbm -= 1.5f;
+                    if (_followerTxDbm < 10.5f) _followerTxDbm = 10.5f;
+                }
+            }
+            ClusterRadioHal::setTxPowerDbm(_followerTxDbm);
+            break;
+        }
+
+        case GW_STATE_LEAF_ONLY: {
+            float leafDbm = (_rtcFast.txFailStreak == 0) ? 15.5f : ((_rtcFast.txFailStreak == 1) ? 18.0f : 20.5f);
+            ClusterRadioHal::setTxPowerDbm(leafDbm);
+            break;
+        }
+
+        case GW_STATE_DISCOVERY:
+        case GW_STATE_CANDIDATE:
+        default: {
+            float discDbm = (_discoverySweepFails == 0) ? 17.0f : 20.5f;
+            ClusterRadioHal::setTxPowerDbm(discDbm);
+            break;
+        }
+    }
+}
+
 void EspHaCluster::enterLeaderMode() {
     if (_gwState == GW_STATE_LEADER) return;
 
@@ -1059,8 +1184,9 @@ void EspHaCluster::enterLeaderMode() {
     _leaderMqttDownSinceMs = millis();
     _failoverCount++;
 
-    Serial.printf("[CLUSTER] >>> ELETTO GATEWAY LEADER ('%s' [%08lX], Score %u) -> Connessione al Router Wi-Fi e Home Assistant!\n",
-                  _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _localScore);
+    updateAdaptiveTxPower();
+    Serial.printf("[CLUSTER] >>> ELETTO GATEWAY LEADER ('%s' [%08lX], Score %u, TX %.1f dBm) -> Connessione al Router Wi-Fi e Home Assistant!\n",
+                  _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _localScore, getCurrentTxPowerDbm());
 
     // FIX: il Leader associato al router deve restare SEMPRE con la radio in ascolto (NONE_SLEEP / PS_NONE):
     // in Modem Sleep il ricevitore e' spento tra i beacon e il Leader perde probe, heartbeat dei Follower
@@ -1108,7 +1234,10 @@ void EspHaCluster::stepDownToFollower(uint32_t newLeaderId, uint16_t newScore, c
     _needFollowerRediscover = true;
     _lastTunnelRegTxMs      = 0;
     _fastTunnelRegLeft      = 3;
+    _followerTxDbm          = 16.5f;
+    _lastAdaptiveTxEvalMs   = millis();
     updateLocalLeaderScore();
+    updateAdaptiveTxPower();
 }
 
 void EspHaCluster::runGatewayStateMachine() {
@@ -1138,6 +1267,14 @@ void EspHaCluster::runGatewayStateMachine() {
             _routerSignalValid = false;
         }
         updateLocalLeaderScore();
+        updateAdaptiveTxPower();
+    }
+
+    if ((now - _lastAdaptiveTxEvalMs) >= 5000UL && _gwState != GW_STATE_FOLLOWER) {
+        _lastAdaptiveTxEvalMs = now;
+        updateAdaptiveTxPower();
+    } else if (_gwState == GW_STATE_FOLLOWER) {
+        updateAdaptiveTxPower();
     }
 
     switch (_gwState) {
@@ -1303,11 +1440,25 @@ void EspHaCluster::runGatewayStateMachine() {
                                     &hb, sizeof(hb), DEFAULT_MAX_TTL, false);
             }
 
-            // Se il Leader non riesce a connettersi al Router o a MQTT per piu' di LEADER_MQTT_FAIL_MAX_MS,
-            // riduce il proprio punteggio cosi' un altro Gateway funzionante puo' subentrare!
+            // Se il Leader non riesce a restare connesso al Router + MQTT per oltre 22 secondi:
+            // FERMA subito WiFi.begin() (che altrimenti fa saltare la radio sui 13 canali rendendola sorda a ESP-NOW!)
+            // e torna in DISCOVERY per cercare un altro Gateway Leader attivo nella rete!
             if (!sClusterMqtt.connected() && _leaderMqttDownSinceMs != 0 &&
-                (now - _leaderMqttDownSinceMs) > (LEADER_MQTT_FAIL_MAX_MS + 5000UL)) {
+                (now - _leaderMqttDownSinceMs) > (LEADER_MQTT_FAIL_MAX_MS + 10000UL)) {
+                Serial.println("[CLUSTER] Wi-Fi/MQTT instabile o assente per >22s: rilascio ruolo LEADER e cerco altri Gateway via ESP-NOW...");
+                if (sClusterMqtt.connected()) {
+                    sClusterMqtt.disconnect();
+                }
+                ClusterRadioHal::disconnectFromRouterKeepEspNow(_clusterChannel);
+                _routerSignalValid   = false;
+                _discoverySweepFails = 0;
+                _gwState             = GW_STATE_DISCOVERY;
+                _stateEnteredMs      = millis();
                 updateLocalLeaderScore();
+                discoverClusterChannelQuick();
+                if (_gwState == GW_STATE_DISCOVERY) {
+                    _stateEnteredMs = millis();
+                }
             }
             break;
         }
@@ -1354,9 +1505,14 @@ void EspHaCluster::runLeaderMqttLoop() {
 
             if (ok) {
                 _leaderMqttDownSinceMs = 0;
+                if (WiFi.status() == WL_CONNECTED) {
+                    _routerRssiEma = static_cast<int8_t>(WiFi.RSSI());
+                    _routerSignalValid = true;
+                }
                 updateLocalLeaderScore();
-                Serial.printf("[CLUSTER-MQTT] Leader connesso a Home Assistant MQTT (IP %s, Canale %u)!\n",
-                              WiFi.localIP().toString().c_str(), _clusterChannel);
+                updateAdaptiveTxPower();
+                Serial.printf("[CLUSTER-MQTT] Leader connesso a Home Assistant MQTT (IP %s, Canale %u, RSSI %d dBm, TX %.1f dBm)!\n",
+                              WiFi.localIP().toString().c_str(), _clusterChannel, _routerRssiEma, getCurrentTxPowerDbm());
 
                 sClusterMqtt.publish(availTopic, "online", true);
 
@@ -1425,6 +1581,28 @@ void EspHaCluster::runLeaderMqttLoop() {
 
     sClusterMqtt.loop();
 
+    if (_pendingLeaderRediscover && sClusterMqtt.connected()) {
+        _pendingLeaderRediscover = false;
+        publishClusterSupervisorDiscovery();
+        publishClusterSupervisorState();
+        if (_localRediscoverCb) _localRediscoverCb();
+        for (size_t i = 0; i < MAX_REMOTE_DEVICES; ++i) {
+            if (_followerTunnels[i].nodeId != 0) {
+                PayloadTunnelMqttCmd re;
+                memset(&re, 0, sizeof(re));
+                strncpy(re.topic, "__REDISC__", sizeof(re.topic) - 1);
+                TrustedNodeRecord* rec = ClusterStorage::findNode(_whitelist, _followerTunnels[i].nodeId);
+                sendEncryptedPacket(PKT_TUNNEL_MQTT_CMD, _followerTunnels[i].nodeId,
+                                    KEY_SLOT_NODE_KEY, rec ? rec->nodeKey : nullptr,
+                                    &re, sizeof(re), DEFAULT_MAX_TTL, false);
+            }
+            if (_remoteDevices[i].nodeId != 0 && _remoteDevices[i].entityCount > 0) {
+                publishRemoteDeviceDiscovery(_remoteDevices[i]);
+                publishRemoteDeviceState(_remoteDevices[i]);
+            }
+        }
+    }
+
     if (_lastClusterDiagPubMs == 0 || (now - _lastClusterDiagPubMs) >= 15000UL || _pairingWindowEndMs != 0) {
         if (_lastClusterDiagPubMs == 0 || (now - _lastClusterDiagPubMs) >= (_pairingWindowEndMs != 0 ? 2000UL : 15000UL)) {
             publishClusterSupervisorState();
@@ -1435,83 +1613,80 @@ void EspHaCluster::runLeaderMqttLoop() {
 void EspHaCluster::publishClusterSupervisorDiscovery() {
     if (!sClusterMqtt.connected()) return;
 
-    auto pubSup = [&](const char* comp, const char* objId, const char* fields) {
-        char topic[140];
-        snprintf(topic, sizeof(topic), "%s/%s/ehc_supervisor/%s/config", _cfg.haDiscoveryPrefix, comp, objId);
-        char payload[900];
-        snprintf(payload, sizeof(payload),
-                 "{"
-                 "\"uniq_id\":\"ehc_sup_%s\","
-                 "\"avty_t\":\"%s/supervisor/availability\","
-                 "%s,"
-                 "\"dev\":{"
-                   "\"ids\":[\"ehc_cluster_supervisor\"],"
-                   "\"name\":\"Cluster Gateway ESP-NOW\","
-                   "\"mdl\":\"Multi-Gateway Auto-Failover\","
-                   "\"mf\":\"EspHaCluster\","
-                   "\"sw\":\"1.0.0\""
-                 "}"
-                 "}",
-                 objId, _cfg.clusterTopicPrefix, fields);
-        sClusterMqtt.publish(topic, payload, true);
+    auto pubSup = [&](const char* comp, const char* objId) {
+        snprintf_P(sMqttFmtTopic, sizeof(sMqttFmtTopic), PSTR("%s/%s/ehc_supervisor/%s/config"), _cfg.haDiscoveryPrefix, comp, objId);
+        snprintf_P(sMqttFmtPayload, sizeof(sMqttFmtPayload),
+                   PSTR("{"
+                        "\"uniq_id\":\"ehc_sup_%s\","
+                        "\"avty_t\":\"%s/supervisor/availability\","
+                        "%s,"
+                        "\"dev\":{"
+                          "\"ids\":[\"ehc_cluster_supervisor\"],"
+                          "\"name\":\"Cluster Gateway ESP-NOW\","
+                          "\"mdl\":\"Multi-Gateway Auto-Failover\","
+                          "\"mf\":\"EspHaCluster\","
+                          "\"sw\":\"1.1.0\""
+                        "}"
+                        "}"),
+                   objId, _cfg.clusterTopicPrefix, sMqttFmtExtra);
+        sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
     };
 
-    char f[320];
-    snprintf(f, sizeof(f),
-             "\"name\":\"Gateway Leader Attivo\",\"ic\":\"mdi:crown\","
-             "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.leader }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "leader_attivo", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Gateway Leader Attivo\",\"ic\":\"mdi:crown\","
+                    "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.leader }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "leader_attivo");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Score Stabilita Leader\",\"ic\":\"mdi:signal-distance-variant\","
-             "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.score }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "leader_score", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Score Stabilita Leader\",\"ic\":\"mdi:signal-distance-variant\","
+                    "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.score }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "leader_score");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Nodi Accoppiati Attivi\",\"ic\":\"mdi:access-point-network\","
-             "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.nodes }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "nodi_attivi", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Nodi Accoppiati Attivi\",\"ic\":\"mdi:access-point-network\","
+                    "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.nodes }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "nodi_attivi");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Contatore Failover\",\"ic\":\"mdi:swap-horizontal-bold\","
-             "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.failovers }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "failover_count", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Contatore Failover\",\"ic\":\"mdi:swap-horizontal-bold\","
+                    "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.failovers }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "failover_count");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Stato Pairing Sicuro\",\"ic\":\"mdi:shield-key-outline\","
-             "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.pairing }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "stato_pairing", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Stato Pairing Sicuro\",\"ic\":\"mdi:shield-key-outline\","
+                    "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.pairing }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "stato_pairing");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Ultimo Evento Sicurezza\",\"ic\":\"mdi:shield-alert-outline\","
-             "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.last_ev }}\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("sensor", "ultimo_evento", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Ultimo Evento Sicurezza\",\"ic\":\"mdi:shield-alert-outline\","
+                    "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.last_ev }}\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("sensor", "ultimo_evento");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Abilita Pairing Nuovi Nodi (60s)\",\"ic\":\"mdi:link-plus\","
-             "\"ent_cat\":\"config\",\"cmd_t\":\"%s/supervisor/cmd/pair\",\"pl_prs\":\"PRESS\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("button", "apri_pairing", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Abilita Pairing Nuovi Nodi (60s)\",\"ic\":\"mdi:link-plus\","
+                    "\"ent_cat\":\"config\",\"cmd_t\":\"%s/supervisor/cmd/pair\",\"pl_prs\":\"PRESS\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("button", "apri_pairing");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Forza Rielezione Leader\",\"ic\":\"mdi:sync-alert\","
-             "\"ent_cat\":\"config\",\"cmd_t\":\"%s/supervisor/cmd/reelect\",\"pl_prs\":\"PRESS\"",
-             _cfg.clusterTopicPrefix);
-    pubSup("button", "forza_rielezione", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Forza Rielezione Leader\",\"ic\":\"mdi:sync-alert\","
+                    "\"ent_cat\":\"config\",\"cmd_t\":\"%s/supervisor/cmd/reelect\",\"pl_prs\":\"PRESS\""),
+               _cfg.clusterTopicPrefix);
+    pubSup("button", "forza_rielezione");
 
-    snprintf(f, sizeof(f),
-             "\"name\":\"Revoca Nodo (ID Hex 8 cifre)\",\"ic\":\"mdi:account-cancel-outline\","
-             "\"ent_cat\":\"config\",\"min\":8,\"max\":10,"
-             "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.revoked }}\","
-             "\"cmd_t\":\"%s/supervisor/cmd/revoke\"",
-             _cfg.clusterTopicPrefix, _cfg.clusterTopicPrefix);
-    pubSup("text", "revoca_nodo", f);
+    snprintf_P(sMqttFmtExtra, sizeof(sMqttFmtExtra),
+               PSTR("\"name\":\"Revoca Nodo (ID Hex 8 cifre)\",\"ic\":\"mdi:account-cancel-outline\","
+                    "\"ent_cat\":\"config\",\"min\":8,\"max\":10,"
+                    "\"stat_t\":\"%s/supervisor/state\",\"val_tpl\":\"{{ value_json.revoked }}\","
+                    "\"cmd_t\":\"%s/supervisor/cmd/revoke\""),
+               _cfg.clusterTopicPrefix, _cfg.clusterTopicPrefix);
+    pubSup("text", "revoca_nodo");
 }
 
 void EspHaCluster::publishClusterSupervisorState() {
@@ -1534,11 +1709,8 @@ void EspHaCluster::publishClusterSupervisorState() {
         snprintf(pairStr, sizeof(pairStr), "Chiuso (Whitelist protetta)");
     }
 
-    char topic[64];
-    snprintf(topic, sizeof(topic), "%s/supervisor/state", _cfg.clusterTopicPrefix);
-
-    char json[384];
-    snprintf(json, sizeof(json),
+    snprintf(sMqttFmtTopic, sizeof(sMqttFmtTopic), "%s/supervisor/state", _cfg.clusterTopicPrefix);
+    snprintf(sMqttFmtPayload, sizeof(sMqttFmtPayload),
              "{"
              "\"leader\":\"%s [%08lX] (CH %u)\","
              "\"score\":%u,"
@@ -1551,7 +1723,7 @@ void EspHaCluster::publishClusterSupervisorState() {
              _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _clusterChannel,
              _localScore, trustedCount, _failoverCount, pairStr, _lastPairingEvent);
 
-    sClusterMqtt.publish(topic, json, true);
+    sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
 }
 
 void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
@@ -1566,10 +1738,9 @@ void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
         if (e.key[0] == '\0') continue;
 
         const char* comp = "sensor";
-        char extra[320];
         if (e.entityType == ENT_SENSOR_FLOAT) {
             comp = "sensor";
-            snprintf(extra, sizeof(extra),
+            snprintf(sMqttFmtExtra, sizeof(sMqttFmtExtra),
                      "\"name\":\"%s\",%s%s%s%s%s%s\"stat_cla\":\"measurement\","
                      "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json.%s }}\"",
                      e.name,
@@ -1578,7 +1749,7 @@ void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
                      _cfg.clusterTopicPrefix, nodeHex, e.key);
         } else if (e.entityType == ENT_BINARY_SENSOR) {
             comp = "binary_sensor";
-            snprintf(extra, sizeof(extra),
+            snprintf(sMqttFmtExtra, sizeof(sMqttFmtExtra),
                      "\"name\":\"%s\",%s%s%s\"pl_on\":\"ON\",\"pl_off\":\"OFF\","
                      "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json.%s }}\"",
                      e.name,
@@ -1586,7 +1757,7 @@ void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
                      _cfg.clusterTopicPrefix, nodeHex, e.key);
         } else if (e.entityType == ENT_SWITCH) {
             comp = "switch";
-            snprintf(extra, sizeof(extra),
+            snprintf(sMqttFmtExtra, sizeof(sMqttFmtExtra),
                      "\"name\":\"%s\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\","
                      "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json.%s }}\","
                      "\"cmd_t\":\"%s/node/%s/cmd/%u\"",
@@ -1594,7 +1765,7 @@ void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
                      _cfg.clusterTopicPrefix, nodeHex, e.entityIndex);
         } else if (e.entityType == ENT_NUMBER) {
             comp = "number";
-            snprintf(extra, sizeof(extra),
+            snprintf(sMqttFmtExtra, sizeof(sMqttFmtExtra),
                      "\"name\":\"%s\",\"min\":%d,\"max\":%d,\"step\":1,\"mode\":\"box\",%s%s%s"
                      "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json.%s }}\","
                      "\"cmd_t\":\"%s/node/%s/cmd/%u\"",
@@ -1604,47 +1775,41 @@ void EspHaCluster::publishRemoteDeviceDiscovery(RemoteDeviceState& dev) {
                      _cfg.clusterTopicPrefix, nodeHex, e.entityIndex);
         } else if (e.entityType == ENT_BUTTON) {
             comp = "button";
-            snprintf(extra, sizeof(extra),
+            snprintf(sMqttFmtExtra, sizeof(sMqttFmtExtra),
                      "\"name\":\"%s\",\"pl_prs\":\"PRESS\","
                      "\"cmd_t\":\"%s/node/%s/cmd/%u\"",
                      e.name, _cfg.clusterTopicPrefix, nodeHex, e.entityIndex);
         }
 
-        char topic[140];
-        snprintf(topic, sizeof(topic), "%s/%s/ehc_%s/%s/config",
-                 _cfg.haDiscoveryPrefix, comp, nodeHex, e.key);
-        char payload[700];
-        snprintf(payload, sizeof(payload),
-                 "{\"uniq_id\":\"ehc_%s_%s\",%s,"
-                 "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Node\",\"mf\":\"EspHaCluster\",\"via_device\":\"ehc_cluster_supervisor\"}}",
-                 nodeHex, e.key, extra, nodeHex, devName);
-        sClusterMqtt.publish(topic, payload, true);
+        snprintf_P(sMqttFmtTopic, sizeof(sMqttFmtTopic), PSTR("%s/%s/ehc_%s/%s/config"),
+                   _cfg.haDiscoveryPrefix, comp, nodeHex, e.key);
+        snprintf_P(sMqttFmtPayload, sizeof(sMqttFmtPayload),
+                   PSTR("{\"uniq_id\":\"ehc_%s_%s\",%s,"
+                        "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Node\",\"mf\":\"EspHaCluster\",\"via_device\":\"ehc_cluster_supervisor\"}}"),
+                   nodeHex, e.key, sMqttFmtExtra, nodeHex, devName);
+        sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
     }
 
     // Sensore RSSI ESP-NOW sempre presente per ogni nodo remoto
-    char rssiTopic[140];
-    snprintf(rssiTopic, sizeof(rssiTopic), "%s/sensor/ehc_%s/rssi/config", _cfg.haDiscoveryPrefix, nodeHex);
-    char rssiPay[520];
-    snprintf(rssiPay, sizeof(rssiPay),
-             "{\"uniq_id\":\"ehc_%s_rssi\",\"name\":\"Segnale ESP-NOW\",\"dev_cla\":\"signal_strength\","
-             "\"unit_of_meas\":\"dBm\",\"ent_cat\":\"diagnostic\","
-             "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json._rssi }}\","
-             "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Node\",\"mf\":\"EspHaCluster\"}}",
-             nodeHex, _cfg.clusterTopicPrefix, nodeHex, nodeHex, devName);
-    sClusterMqtt.publish(rssiTopic, rssiPay, true);
+    snprintf_P(sMqttFmtTopic, sizeof(sMqttFmtTopic), PSTR("%s/sensor/ehc_%s/rssi/config"), _cfg.haDiscoveryPrefix, nodeHex);
+    snprintf_P(sMqttFmtPayload, sizeof(sMqttFmtPayload),
+               PSTR("{\"uniq_id\":\"ehc_%s_rssi\",\"name\":\"Segnale ESP-NOW\",\"dev_cla\":\"signal_strength\","
+                    "\"unit_of_meas\":\"dBm\",\"ent_cat\":\"diagnostic\","
+                    "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json._rssi }}\","
+                    "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Node\",\"mf\":\"EspHaCluster\"}}"),
+               nodeHex, _cfg.clusterTopicPrefix, nodeHex, nodeHex, devName);
+    sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
 
     // Se il nodo e' a batteria, pubblica automaticamente anche il sensore Batteria (%)!
     if (dev.batteryPct <= 100) {
-        char batTopic[140];
-        snprintf(batTopic, sizeof(batTopic), "%s/sensor/ehc_%s/battery/config", _cfg.haDiscoveryPrefix, nodeHex);
-        char batPay[520];
-        snprintf(batPay, sizeof(batPay),
-                 "{\"uniq_id\":\"ehc_%s_bat\",\"name\":\"Batteria\",\"dev_cla\":\"battery\","
-                 "\"unit_of_meas\":\"%%\",\"ent_cat\":\"diagnostic\","
-                 "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json._bat }}\","
-                 "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Battery Leaf\",\"mf\":\"EspHaCluster\"}}",
-                 nodeHex, _cfg.clusterTopicPrefix, nodeHex, nodeHex, devName);
-        sClusterMqtt.publish(batTopic, batPay, true);
+        snprintf_P(sMqttFmtTopic, sizeof(sMqttFmtTopic), PSTR("%s/sensor/ehc_%s/battery/config"), _cfg.haDiscoveryPrefix, nodeHex);
+        snprintf_P(sMqttFmtPayload, sizeof(sMqttFmtPayload),
+                   PSTR("{\"uniq_id\":\"ehc_%s_bat\",\"name\":\"Batteria\",\"dev_cla\":\"battery\","
+                        "\"unit_of_meas\":\"%%\",\"ent_cat\":\"diagnostic\","
+                        "\"stat_t\":\"%s/node/%s/state\",\"val_tpl\":\"{{ value_json._bat }}\","
+                        "\"dev\":{\"ids\":[\"ehc_%s\"],\"name\":\"%s\",\"mdl\":\"ESP-NOW Battery Leaf\",\"mf\":\"EspHaCluster\"}}"),
+                   nodeHex, _cfg.clusterTopicPrefix, nodeHex, nodeHex, devName);
+        sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
     }
 
     dev.discoveryPublished = true;
@@ -1656,33 +1821,31 @@ void EspHaCluster::publishRemoteDeviceState(const RemoteDeviceState& dev) {
     char nodeHex[12];
     snprintf(nodeHex, sizeof(nodeHex), "%08lX", static_cast<unsigned long>(dev.nodeId));
 
-    char json[512];
-    size_t pos = static_cast<size_t>(snprintf(json, sizeof(json), "{\"_rssi\":%d", static_cast<int>(dev.lastRssi)));
-    if (dev.batteryPct <= 100 && pos < sizeof(json) - 32) {
-        pos += static_cast<size_t>(snprintf(json + pos, sizeof(json) - pos, ",\"_bat\":%u,\"_mv\":%u",
+    size_t pos = static_cast<size_t>(snprintf(sMqttFmtPayload, sizeof(sMqttFmtPayload), "{\"_rssi\":%d", static_cast<int>(dev.lastRssi)));
+    if (dev.batteryPct <= 100 && pos < sizeof(sMqttFmtPayload) - 32) {
+        pos += static_cast<size_t>(snprintf(sMqttFmtPayload + pos, sizeof(sMqttFmtPayload) - pos, ",\"_bat\":%u,\"_mv\":%u",
                                             dev.batteryPct, dev.batteryMv));
     }
 
     for (uint8_t i = 0; i < dev.entityCount && i < 8; ++i) {
         const CompactEntityDef& e = dev.entities[i];
-        if (e.key[0] == '\0' || pos >= sizeof(json) - 40) continue;
+        if (e.key[0] == '\0' || pos >= sizeof(sMqttFmtPayload) - 40) continue;
 
         if (e.entityType == ENT_SENSOR_FLOAT) {
             float fv = static_cast<float>(dev.values[i]) / 100.0f;
-            pos += static_cast<size_t>(snprintf(json + pos, sizeof(json) - pos, ",\"%s\":%.2f", e.key, fv));
+            pos += static_cast<size_t>(snprintf(sMqttFmtPayload + pos, sizeof(sMqttFmtPayload) - pos, ",\"%s\":%.2f", e.key, fv));
         } else if (e.entityType == ENT_BINARY_SENSOR || e.entityType == ENT_SWITCH) {
-            pos += static_cast<size_t>(snprintf(json + pos, sizeof(json) - pos, ",\"%s\":\"%s\"",
+            pos += static_cast<size_t>(snprintf(sMqttFmtPayload + pos, sizeof(sMqttFmtPayload) - pos, ",\"%s\":\"%s\"",
                                                 e.key, (dev.values[i] != 0) ? "ON" : "OFF"));
         } else if (e.entityType == ENT_NUMBER) {
-            pos += static_cast<size_t>(snprintf(json + pos, sizeof(json) - pos, ",\"%s\":%ld",
+            pos += static_cast<size_t>(snprintf(sMqttFmtPayload + pos, sizeof(sMqttFmtPayload) - pos, ",\"%s\":%ld",
                                                 e.key, static_cast<long>(dev.values[i])));
         }
     }
-    snprintf(json + pos, sizeof(json) - pos, "}");
+    snprintf(sMqttFmtPayload + pos, sizeof(sMqttFmtPayload) - pos, "}");
 
-    char topic[80];
-    snprintf(topic, sizeof(topic), "%s/node/%s/state", _cfg.clusterTopicPrefix, nodeHex);
-    sClusterMqtt.publish(topic, json, true);
+    snprintf(sMqttFmtTopic, sizeof(sMqttFmtTopic), "%s/node/%s/state", _cfg.clusterTopicPrefix, nodeHex);
+    sClusterMqtt.publish(sMqttFmtTopic, sMqttFmtPayload, true);
 }
 
 void EspHaCluster::_handleRawMqttCallback(char* topic, uint8_t* payload, unsigned int length) {
@@ -1696,25 +1859,8 @@ void EspHaCluster::_handleRawMqttCallback(char* topic, uint8_t* payload, unsigne
     snprintf(haBirth, sizeof(haBirth), "%s/status", _cfg.haDiscoveryPrefix);
     if (strcmp(topic, haBirth) == 0) {
         if (strcmp(msg, "online") == 0) {
-            publishClusterSupervisorDiscovery();
-            publishClusterSupervisorState();
-            if (_localRediscoverCb) _localRediscoverCb();
-            // Chiedi anche a tutti i Follower registrati di ripubblicare il loro Discovery!
-            for (size_t i = 0; i < MAX_REMOTE_DEVICES; ++i) {
-                if (_followerTunnels[i].nodeId != 0) {
-                    PayloadTunnelMqttCmd re;
-                    memset(&re, 0, sizeof(re));
-                    strncpy(re.topic, "__REDISC__", sizeof(re.topic) - 1);
-                    TrustedNodeRecord* rec = ClusterStorage::findNode(_whitelist, _followerTunnels[i].nodeId);
-                    sendEncryptedPacket(PKT_TUNNEL_MQTT_CMD, _followerTunnels[i].nodeId,
-                                        KEY_SLOT_NODE_KEY, rec ? rec->nodeKey : nullptr,
-                                        &re, sizeof(re), DEFAULT_MAX_TTL, false);
-                }
-                if (_remoteDevices[i].nodeId != 0 && _remoteDevices[i].entityCount > 0) {
-                    publishRemoteDeviceDiscovery(_remoteDevices[i]);
-                    publishRemoteDeviceState(_remoteDevices[i]);
-                }
-            }
+            // Differisci al loop top-level per evitare overflow dello stack da 4 KB su ESP8266 dentro PubSubClient!
+            _pendingLeaderRediscover = true;
         }
         return;
     }
@@ -1920,7 +2066,7 @@ bool EspHaCluster::discoverClusterChannelQuick() {
         uint8_t dummy = 0;
         uint32_t t0 = millis();
         bool resent = false;
-        sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, 1, false);
+        sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, DEFAULT_MAX_TTL, false);
 
         // FIX: finestra 80ms (prima 16ms): il Leader risponde solo al passaggio successivo del suo loop,
         // quindi la risposta arrivava quando il nodo era gia' passato al canale seguente.
@@ -1933,7 +2079,7 @@ bool EspHaCluster::discoverClusterChannelQuick() {
             }
             if (!resent && (millis() - t0) >= (DISCOVER_DWELL_MS / 2)) {
                 resent = true;
-                sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, 1, false);
+                sendEncryptedPacket(PKT_DISCOVER_PROBE, NODE_ID_BROADCAST, KEY_SLOT_BROADCAST, nullptr, &dummy, 1, DEFAULT_MAX_TTL, false);
             }
             delay(1);
         }
@@ -1978,20 +2124,20 @@ bool EspHaCluster::ensurePairedBlocking(uint32_t timeoutMs) {
 bool EspHaCluster::pushCompactTelemetry(bool sendSchemaToo, bool waitForAckMailbox, uint32_t ackTimeoutMs) {
     // Se siamo noi stessi il Leader, pubblichiamo direttamente le nostre entita' su MQTT!
     if (_gwState == GW_STATE_LEADER) {
-        RemoteDeviceState selfDev;
-        memset(&selfDev, 0, sizeof(selfDev));
-        selfDev.nodeId      = _localNodeId;
-        strncpy(selfDev.nodeName, _cfg.nodeName, sizeof(selfDev.nodeName) - 1);
-        selfDev.entityCount = (_localEntityCount <= 8) ? _localEntityCount : 8;
-        selfDev.batteryPct  = _batteryPct;
-        selfDev.batteryMv   = _batteryMv;
-        selfDev.lastRssi    = _routerRssiEma;
-        for (uint8_t i = 0; i < selfDev.entityCount; ++i) {
-            selfDev.entities[i] = _localEntities[i].def;
-            selfDev.values[i]   = _localEntities[i].currentValue;
+        static RemoteDeviceState sSelfDev;
+        memset(&sSelfDev, 0, sizeof(sSelfDev));
+        sSelfDev.nodeId      = _localNodeId;
+        strncpy(sSelfDev.nodeName, _cfg.nodeName, sizeof(sSelfDev.nodeName) - 1);
+        sSelfDev.entityCount = (_localEntityCount <= 8) ? _localEntityCount : 8;
+        sSelfDev.batteryPct  = _batteryPct;
+        sSelfDev.batteryMv   = _batteryMv;
+        sSelfDev.lastRssi    = _routerRssiEma;
+        for (uint8_t i = 0; i < sSelfDev.entityCount; ++i) {
+            sSelfDev.entities[i] = _localEntities[i].def;
+            sSelfDev.values[i]   = _localEntities[i].currentValue;
         }
-        if (sendSchemaToo) publishRemoteDeviceDiscovery(selfDev);
-        publishRemoteDeviceState(selfDev);
+        if (sendSchemaToo) publishRemoteDeviceDiscovery(sSelfDev);
+        publishRemoteDeviceState(sSelfDev);
         return true;
     }
 
@@ -2133,6 +2279,15 @@ bool EspHaCluster::publishCustomMqtt(const char* topic, const char* payload, boo
     if (_nextTunnelTransferId == 0) _nextTunnelTransferId = 1;
 
     for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        if (attempt > 0 && _cfg.maxTxPower && _cfg.adaptiveTxPower) {
+            // Boost istantaneo potenza TX se il primo invio non ha ricevuto ACK entro 48 ms!
+            float boostDbm = (attempt == 1) ? 18.0f : 20.5f;
+            if (_followerTxDbm < boostDbm) {
+                _followerTxDbm = boostDbm;
+                _lastAdaptiveTxEvalMs = millis();
+                ClusterRadioHal::setTxPowerDbm(_followerTxDbm);
+            }
+        }
         _ackReceivedFlag = false;
 
         bool txOk = true;
