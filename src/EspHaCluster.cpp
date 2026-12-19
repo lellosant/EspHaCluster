@@ -1095,8 +1095,8 @@ void EspHaCluster::updateAdaptiveTxPower() {
         if (rssi >= -55) return 9.5f;
         if (rssi >= -65) return 12.5f;
         if (rssi >= -73) return 15.5f;
-        if (rssi >= -81) return 18.0f;
-        return 20.5f;
+        if (rssi >= -78) return 18.0f;
+        return 20.5f; // Segnale debole (< -78 dBm): SEMPRE massima potenza antenna (19.5 dBm ESP32 / 20.5 dBm ESP8266)!
     };
 
     uint32_t now = millis();
@@ -1104,8 +1104,12 @@ void EspHaCluster::updateAdaptiveTxPower() {
     switch (_gwState) {
         case GW_STATE_LEADER: {
             if (!ClusterRadioHal::isRouterConnected()) {
-                // In fase iniziale di associazione evita il picco da 420 mA; alza a 20.5 dBm solo se stenta >15s
-                float assocDbm = ((now - _stateEnteredMs) < 15000UL) ? 17.0f : 20.5f;
+                // Su ESP32 o se il segnale e' debole/ignoto (< -75 dBm), usa SUBITO il 100% della potenza massima!
+                // Riduce a 16.5 dBm nei primi 8s SOLO su ESP8266 quando abbiamo gia' verificato che il router e' vicino.
+                bool routerKnownStrong = (_routerSignalValid && _routerRssiEma >= -75);
+                float assocDbm = (!LOCAL_IS_ESP32 && routerKnownStrong && (now - _stateEnteredMs) < 8000UL)
+                                     ? 16.5f
+                                     : 20.5f;
                 ClusterRadioHal::setTxPowerDbm(assocDbm);
                 return;
             }
@@ -1167,8 +1171,8 @@ void EspHaCluster::updateAdaptiveTxPower() {
         case GW_STATE_DISCOVERY:
         case GW_STATE_CANDIDATE:
         default: {
-            float discDbm = (_discoverySweepFails == 0) ? 17.0f : 20.5f;
-            ClusterRadioHal::setTxPowerDbm(discDbm);
+            bool needFullPower = LOCAL_IS_ESP32 || !_routerSignalValid || _routerRssiEma < -75 || _discoverySweepFails > 0;
+            ClusterRadioHal::setTxPowerDbm(needFullPower ? 20.5f : 17.0f);
             break;
         }
     }
@@ -1185,14 +1189,16 @@ void EspHaCluster::enterLeaderMode() {
     _failoverCount++;
 
     updateAdaptiveTxPower();
-    Serial.printf("[CLUSTER] >>> ELETTO GATEWAY LEADER ('%s' [%08lX], Score %u, TX %.1f dBm) -> Connessione al Router Wi-Fi e Home Assistant!\n",
-                  _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _localScore, getCurrentTxPowerDbm());
+    bool weakOrFarWifi = (!_routerSignalValid || _routerRssiEma <= -83);
+    Serial.printf("[CLUSTER] >>> ELETTO GATEWAY LEADER ('%s' [%08lX], Score %u, TX %.1f dBm%s) -> Connessione al Router Wi-Fi e Home Assistant!\n",
+                  _cfg.nodeName, static_cast<unsigned long>(_localNodeId), _localScore, getCurrentTxPowerDbm(),
+                  LOCAL_IS_ESP32 ? ", HT20" : "");
 
     // FIX: il Leader associato al router deve restare SEMPRE con la radio in ascolto (NONE_SLEEP / PS_NONE):
     // in Modem Sleep il ricevitore e' spento tra i beacon e il Leader perde probe, heartbeat dei Follower
     // e comandi ESP-NOW (e' il motivo per cui i nodi non lo trovavano).
     ClusterRadioHal::connectToRouter(_cfg.wifiSsid, _cfg.wifiPassword, _cfg.wifiHostname,
-                                     _cfg.maxTxPower, false);
+                                     _cfg.maxTxPower, false, weakOrFarWifi);
     _lastWifiAttemptMs = millis();
     _lastRouterScanMs  = millis();
     _lastMqttAttemptMs = 0;
@@ -1256,9 +1262,14 @@ void EspHaCluster::runGatewayStateMachine() {
         uint8_t newCh = _clusterChannel;
         if (ClusterRadioHal::measureRouterSignal(_cfg.wifiSsid, _gwState == GW_STATE_LEADER,
                                                  newRssi, newCh, _clusterChannel)) {
-            int diff = abs(static_cast<int>(newRssi) - static_cast<int>(_routerRssiEma));
-            _routerRssiJitter  = static_cast<uint8_t>((_routerRssiJitter * 3 + diff) / 4);
-            _routerRssiEma     = static_cast<int8_t>((static_cast<int>(_routerRssiEma) * 3 + newRssi) / 4);
+            if (!_routerSignalValid) {
+                _routerRssiEma    = newRssi;
+                _routerRssiJitter = 0;
+            } else {
+                int diff = abs(static_cast<int>(newRssi) - static_cast<int>(_routerRssiEma));
+                _routerRssiJitter = static_cast<uint8_t>((_routerRssiJitter * 3 + diff) / 4);
+                _routerRssiEma    = static_cast<int8_t>((static_cast<int>(_routerRssiEma) * 3 + newRssi) / 4);
+            }
             _routerSignalValid = true;
             if (_gwState == GW_STATE_LEADER && newCh >= 1 && newCh <= 13) {
                 _clusterChannel = newCh;
@@ -1476,10 +1487,12 @@ void EspHaCluster::runLeaderMqttLoop() {
         if (_leaderMqttDownSinceMs == 0) _leaderMqttDownSinceMs = now;
         if ((now - _lastWifiAttemptMs) >= 20000UL) {
             _lastWifiAttemptMs = now;
-            Serial.printf("[CLUSTER-WIFI] Tentativo riconnessione a '%s' (stato WiFi=%d)...\n",
-                          _cfg.wifiSsid, static_cast<int>(WiFi.status()));
+            updateAdaptiveTxPower();
+            bool weakOrFarWifi = (!_routerSignalValid || _routerRssiEma <= -80);
+            Serial.printf("[CLUSTER-WIFI] Tentativo riconnessione a '%s' (stato WiFi=%d, TX=%.1f dBm)...\n",
+                          _cfg.wifiSsid, static_cast<int>(WiFi.status()), getCurrentTxPowerDbm());
             ClusterRadioHal::connectToRouter(_cfg.wifiSsid, _cfg.wifiPassword, _cfg.wifiHostname,
-                                             _cfg.maxTxPower, false);
+                                             _cfg.maxTxPower, false, weakOrFarWifi);
         }
         return;
     }

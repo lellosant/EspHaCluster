@@ -41,7 +41,7 @@ public:
 
     // Connette o disconnette lo stack Wi-Fi STA dal Router (solo il Leader si connette!)
     static void connectToRouter(const char* ssid, const char* password, const char* hostname,
-                                bool maxTxPower, bool enableModemSleep);
+                                bool maxTxPower, bool enableModemSleep, bool forceLongRange11bg = false);
     static void disconnectFromRouterKeepEspNow(uint8_t keepChannel);
     static bool isRouterConnected();
 

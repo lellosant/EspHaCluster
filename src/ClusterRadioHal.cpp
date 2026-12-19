@@ -132,8 +132,11 @@ bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
     // FIX CRITICO ESP32: un Gateway/Follower ESP-NOW NON associato a un AP non ha beacon DTIM:
     // se WIFI_PS_MIN_MODEM e' attivo, la radio spegne l'RX e perde comandi, probe e heartbeat ESP-NOW!
     esp_wifi_set_ps(WIFI_PS_NONE);
+    // Scansiona sempre tutti i canali e sceglie l'AP col segnale piu' forte (fondamentale con reti Mesh/Extender!)
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     sCurrentTxDbm = -1.0f;
-    setTxPowerDbm(maxTxPower ? 17.0f : 13.0f);
+    setTxPowerDbm(maxTxPower ? 20.0f : 13.0f);
 
     if (sEspNowReady) {
         esp_now_deinit();
@@ -167,18 +170,39 @@ bool ClusterRadioHal::initRadio(bool maxTxPower, bool enableModemSleep) {
 
 void ClusterRadioHal::setTxPowerDbm(float dbm) {
 #if defined(ESP32)
-    wifi_power_t lvl = WIFI_POWER_8_5dBm;
-    float eff = 8.5f;
-    if (dbm >= 19.2f)      { lvl = WIFI_POWER_19_5dBm; eff = 19.5f; }
-    else if (dbm >= 18.0f) { lvl = WIFI_POWER_18_5dBm; eff = 18.5f; }
-    else if (dbm >= 16.0f) { lvl = WIFI_POWER_17dBm;   eff = 17.0f; }
-    else if (dbm >= 14.0f) { lvl = WIFI_POWER_15dBm;   eff = 15.0f; }
-    else if (dbm >= 12.0f) { lvl = WIFI_POWER_13dBm;   eff = 13.0f; }
-    else if (dbm >= 10.0f) { lvl = WIFI_POWER_11dBm;   eff = 11.0f; }
+    // Su ESP32 v1 originale (CONFIG_IDF_TARGET_ESP32), phy_init_data.h (riga 78) limita il tetto fisico a 78 (19.5 dBm)
+    // e esp_wifi_get_max_tx_power() restituisce 72 (18 dBm intero di wifi_country_t) per tutto il range [72..79].
+    // Su ESP32-C3/S3 invece phy_init_data arriva a 80 (20.0 dBm).
+  #if defined(CONFIG_IDF_TARGET_ESP32)
+    const int8_t TOP_QDBM = 78;
+    const int8_t TOP_READBACK_QDBM = 72;
+    const float  TOP_EFF_DBM = 19.5f;
+  #else
+    const int8_t TOP_QDBM = 80;
+    const int8_t TOP_READBACK_QDBM = 80;
+    const float  TOP_EFF_DBM = 20.0f;
+  #endif
 
-    if (sCurrentTxDbm < 0.0f || (eff - sCurrentTxDbm) >= 0.2f || (sCurrentTxDbm - eff) >= 0.2f) {
-        sCurrentTxDbm = eff;
-        WiFi.setTxPower(lvl);
+    int8_t qDbm = 34; // 8.5 dBm
+    int8_t expectedReadback = 34;
+    float eff = 8.5f;
+    if (dbm >= 19.2f)      { qDbm = TOP_QDBM; expectedReadback = TOP_READBACK_QDBM; eff = TOP_EFF_DBM; }
+    else if (dbm >= 17.5f) { qDbm = 72;       expectedReadback = 72;                eff = 18.0f; }
+    else if (dbm >= 16.0f) { qDbm = 66;       expectedReadback = 66;                eff = 16.5f; }
+    else if (dbm >= 14.5f) { qDbm = 60;       expectedReadback = 60;                eff = 15.0f; }
+    else if (dbm >= 12.5f) { qDbm = 52;       expectedReadback = 52;                eff = 13.0f; }
+    else if (dbm >= 10.5f) { qDbm = 44;       expectedReadback = 44;                eff = 11.0f; }
+
+    int8_t hwQuarter = 0;
+    bool hwOk = (esp_wifi_get_max_tx_power(&hwQuarter) == ESP_OK);
+    bool hwMismatch = (hwOk && hwQuarter != expectedReadback);
+
+    if (sCurrentTxDbm < 0.0f || hwMismatch || (eff - sCurrentTxDbm) >= 0.2f || (sCurrentTxDbm - eff) >= 0.2f) {
+        if (esp_wifi_set_max_tx_power(qDbm) == ESP_OK) {
+            sCurrentTxDbm = eff;
+        } else {
+            sCurrentTxDbm = -1.0f; // Riprova al ciclo successivo appena il driver Wi-Fi e' avviato
+        }
     }
 #elif defined(ESP8266)
     if (dbm < 8.5f) dbm = 8.5f;
@@ -194,7 +218,18 @@ void ClusterRadioHal::setTxPowerDbm(float dbm) {
 }
 
 float ClusterRadioHal::getCurrentTxPowerDbm() {
+#if defined(ESP32)
+    if (sCurrentTxDbm > 0.0f) {
+        return sCurrentTxDbm;
+    }
+    int8_t hwQuarter = 0;
+    if (esp_wifi_get_max_tx_power(&hwQuarter) == ESP_OK && hwQuarter > 0) {
+        return static_cast<float>(hwQuarter) * 0.25f;
+    }
+    return 19.5f;
+#else
     return (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : 17.0f;
+#endif
 }
 
 void ClusterRadioHal::getLocalMacAndId(uint8_t outMac[6], uint32_t& outNodeId) {
@@ -327,7 +362,12 @@ bool ClusterRadioHal::measureRouterSignal(const char* routerSsid, bool isConnect
 
     // Scansione mirata sul singolo SSID SENZA associarsi al Router!
 #if defined(ESP32)
-    int16_t n = WiFi.scanNetworks(false, false, false, 240, 0, routerSsid);
+    float prevTx = sCurrentTxDbm;
+    setTxPowerDbm(20.0f); // Usa sempre massima potenza (step 80 = 20.0 dBm) durante lo scan per router lontani
+    int16_t n = WiFi.scanNetworks(false, false, false, 320, 0, routerSsid);
+    if (prevTx > 0.0f && prevTx < 19.5f) {
+        setTxPowerDbm(prevTx);
+    }
 #elif defined(ESP8266)
     int8_t n = WiFi.scanNetworks(false, false, 0, reinterpret_cast<uint8_t*>(const_cast<char*>(routerSsid)));
 #endif
@@ -362,13 +402,23 @@ bool ClusterRadioHal::measureRouterSignal(const char* routerSsid, bool isConnect
 }
 
 void ClusterRadioHal::connectToRouter(const char* ssid, const char* password, const char* hostname,
-                                      bool maxTxPower, bool enableModemSleep) {
+                                      bool maxTxPower, bool enableModemSleep, bool forceLongRange11bg) {
+    (void)forceLongRange11bg;
 #if defined(ESP8266)
     // Da Leader ci associamo al router: spegniamo il SoftAP nascosto usato in modalita' Follower
     if ((WiFi.getMode() & WIFI_AP) != 0) {
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
     }
+#elif defined(ESP32)
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    // Mantieni 802.11b/g/n attivo (richiesto dai router TP-Link moderni e da HT40/WPA2, altrimenti fallisce con stato=5!)
+    // ma forza larghezza di banda HT20 (20 MHz invece di 40 MHz -> dimezza il rumore di fondo guadagnando +3 dB SNR!)
+    // e aumenta il timeout beacon da 6s a 16s per non cadere mai su segnali al limite (-90..-95 dBm).
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    esp_wifi_set_inactive_time(WIFI_IF_STA, 16);
 #endif
     if (hostname && hostname[0] != '\0') {
         WiFi.setHostname(hostname);
@@ -381,7 +431,7 @@ void ClusterRadioHal::connectToRouter(const char* ssid, const char* password, co
 #elif defined(ESP8266)
     WiFi.setSleepMode(enableModemSleep ? WIFI_MODEM_SLEEP : WIFI_NONE_SLEEP);
 #endif
-    float targetTx = (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : (maxTxPower ? 17.0f : 13.5f);
+    float targetTx = (sCurrentTxDbm > 0.0f) ? sCurrentTxDbm : (maxTxPower ? 20.0f : 13.5f);
     sCurrentTxDbm = -1.0f;
     setTxPowerDbm(targetTx);
 }
