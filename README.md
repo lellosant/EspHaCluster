@@ -2,38 +2,42 @@
 
 # EspHaCluster
 
-**High-Availability ESP-NOW Mesh & Single-Leader Wi-Fi/MQTT Bridge for Home Assistant**
+**Connect dozens of ESP32/ESP8266 sensors to Home Assistant using just 1 Wi-Fi slot.**
+*High-Availability ESP-NOW Mesh & Single-Leader Wi-Fi/MQTT Bridge with ChaCha20-Poly1305 Security*
 
 [![CI Build](https://github.com/lellosant/EspHaCluster/actions/workflows/ci.yml/badge.svg)](https://github.com/lellosant/EspHaCluster/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/version-1.0.0-0066cc.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/lellosant/EspHaCluster?color=0066cc)](https://github.com/lellosant/EspHaCluster/releases)
 [![Architectures](https://img.shields.io/badge/arch-ESP32%20%7C%20ESP32--C3%20%7C%20ESP32--S3%20%7C%20ESP8266-1f2937.svg)](#supported-hardware)
 [![Cryptography](https://img.shields.io/badge/crypto-RFC%208439%20ChaCha20--Poly1305-059669.svg)](SECURITY.md)
-[![License](https://img.shields.io/badge/license-GPLv3%20%7C%20Commercial-b45309.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPLv3%20%7C%20Commercial-b45309.svg)](#licensing)
+[![GitHub Stars](https://img.shields.io/github/stars/lellosant/EspHaCluster?style=social)](https://github.com/lellosant/EspHaCluster/stargazers)
 
 **English** · [Italiano](docs/README.it.md) · [Español](docs/README.es.md) · [Deutsch](docs/README.de.md) · [Français](docs/README.fr.md) · [简体中文](docs/README.zh-CN.md) · [Português](docs/README.pt.md)
 
 </div>
 
----
-
-## Table of Contents
+<details>
+<summary><strong>Table of Contents</strong></summary>
 
 - [Overview](#overview)
 - [Engineering Comparison](#engineering-comparison)
-- [System Architecture](#system-architecture)
+- [Installation](#installation)
+- [Quick Start & Usage](#quick-start--usage)
+  - [A. Redundant Auto-Failover Gateway](#a-redundant-auto-failover-gateway)
+  - [B. Air-Gapped / Wi-Fi-less Multi-Hop Range Extender](#b-air-gapped--wi-fi-less-multi-hop-range-extender)
+  - [C. Ultra-Low-Power Battery Leaf Node](#c-ultra-low-power-battery-leaf-node)
+  - [D. Transparent Chunked MQTT & Remote NTP Tunnel](#d-transparent-chunked-mqtt--remote-ntp-tunnel-with-cumulative-retry--auto-rediscovery)
+- [Home Assistant Control Plane](#home-assistant-control-plane)
+- [System Architecture & Protocol Deep Dive](#system-architecture--protocol-deep-dive)
   - [1. Zero-Association RF Scoring & Leader Election](#1-zero-association-rf-scoring--leader-election)
-  - [2. Failover State Machine & Split-Brain Prevention](#2-failover-state-machine--split-brain-prevention)
+  - [2. Failover State Machine, Adaptive Zone Leader & Split-Brain Prevention](#2-failover-state-machine-adaptive-zone-leader--split-brain-prevention)
   - [3. Wire Format & End-to-End RFC 8439 Security](#3-wire-format--end-to-end-rfc-8439-security)
   - [4. RTC-Cached Deep Sleep & Piggybacked ACK Mailbox](#4-rtc-cached-deep-sleep--piggybacked-ack-mailbox)
-- [Installation](#installation)
-- [Usage & Code Reference](#usage--code-reference)
-  - [Redundant Auto-Failover Gateway](#a-redundant-auto-failover-gateway)
-  - [Air-Gapped / Wi-Fi-less Multi-Hop Range Extender](#b-air-gapped--wi-fi-less-multi-hop-range-extender)
-  - [Ultra-Low-Power Battery Leaf Node](#c-ultra-low-power-battery-leaf-node)
-  - [Transparent Chunked MQTT & Remote NTP Tunnel](#d-transparent-chunked-mqtt--remote-ntp-tunnel)
-- [Home Assistant Control Plane](#home-assistant-control-plane)
 - [API Specification](#api-specification)
-- [Licensing (Dual License: GPLv3 / Commercial)](#licensing)
+- [Supported Hardware](#supported-hardware)
+- [Licensing](#licensing)
+
+</details>
 
 ---
 
@@ -45,12 +49,18 @@ Deploying large fleets of Espressif microcontrollers (`ESP32`, `ESP32-C3`, `ESP3
 2. **WPA2/DHCP Energy Overhead**: Establishing a Wi-Fi + TCP + MQTT session requires `2,500–6,000 ms` at `80–180 mA`, limiting battery-operated sensors to weeks of runtime.
 3. **Single-Gateway Fragility in Raw ESP-NOW**: Traditional ESP-NOW-to-MQTT bridges rely on a single hardcoded gateway (a single point of failure), lack broadcast authentication, cap encrypted peers to 6 on ESP8266 hardware, and cannot deliver downlink commands to sleeping sensors.
 
-**`EspHaCluster`** implements a deterministic, zero-extra-hardware Layer-2 clustering protocol on top of raw `802.11` ESP-NOW frames:
+**`EspHaCluster`** solves all three with a deterministic, zero-extra-hardware Layer-2 clustering protocol on top of raw `802.11` ESP-NOW frames:
 
-- **Adaptive Zone Leader (Smart Wi-Fi vs. ESP-NOW Routing)**: Gateways in the same RF zone (`Peer Link Quality ≥ 75%`, direct 1-hop) consolidate onto **strictly one elected Leader** (`0` redundant router load). Conversely, if two gateways are separated by thick walls or long outdoor spans (`Peer Link Quality < 50%` or Multi-Hop) while enjoying strong local Wi-Fi (`RSSI ≥ -80 dBm`), each automatically operates as an independent **Zone Leader** on direct Wi-Fi + MQTT (with a 10-minute anti-flapping hold) while serving nearby battery/air-gapped nodes.
+- **Adaptive Zone Leader (Smart Wi-Fi vs. ESP-NOW Routing)**: Gateways in the same RF zone (`Peer Link Quality ≥ 75%`, direct 1-hop) consolidate onto **strictly one elected Leader** (`0` redundant router load). If two gateways are separated by thick walls or long outdoor spans (`Peer Link Quality < 50%` or Multi-Hop) while enjoying strong local Wi-Fi (`RSSI ≥ -80 dBm`), each automatically operates as an independent **Zone Leader** on direct Wi-Fi + MQTT (with a 10-minute anti-flapping hold) while serving nearby battery/air-gapped nodes.
 - **Resilient Long-Range Failover**: Standby gateways remain unassociated from the Wi-Fi Access Point (`0` router load) while continuously auditing their Zone Leader (`10 s` loss-tolerant heartbeat window, `45 s` Leader Wi-Fi/MQTT grace window, and ESP8266 hidden-AP baseband RX keep-alive).
 - **Air-Gapped Multi-Hop Extenders**: Gateways deployed far beyond Wi-Fi coverage (`wifiSsid = ""`) automatically lock onto the cluster's radio channel, relay multi-hop traffic up to 3 hops, and expose local actuators/sensors to Home Assistant.
 - **Multi-Year Battery Autonomy**: Deep-sleep leaf nodes complete full encrypted telemetry transmission and bidirectional command retrieval in **`18–28 ms`**, achieving **2.5–3+ years** on a single `1500 mAh LiFePO4` cell.
+
+<!--
+SUGGERIMENTO: appena carichi uno screenshot della pagina dispositivo in Home Assistant
+(es. in docs/ha-control-plane.png), decommenta la riga qui sotto!
+![EspHaCluster in Home Assistant](docs/ha-control-plane.png)
+-->
 
 ---
 
@@ -70,7 +80,173 @@ Deploying large fleets of Espressif microcontrollers (`ESP32`, `ESP32-C3`, `ESP3
 
 ---
 
-## System Architecture
+## Installation
+
+### PlatformIO (Recommended)
+
+Add to your `platformio.ini`:
+
+```ini
+[env:esp32]
+platform = espressif32          ; Or espressif8266 (e.g. board = d1_mini)
+board = esp32doit-devkit-v1
+framework = arduino
+lib_deps =
+    [https://github.com/lellosant/EspHaCluster.git](https://github.com/lellosant/EspHaCluster.git)
+    knolleary/PubSubClient @ ^2.8
+```
+
+### Arduino IDE / Portable Vendor Copy
+
+1. Download this repository as a `.ZIP` archive and select **Sketch → Include Library → Add .ZIP Library...** in Arduino IDE (install `PubSubClient` via Library Manager), **or**
+2. Copy the `EspHaCluster` directory directly into your project's `lib/EspHaCluster` folder.
+
+---
+
+## Quick Start & Usage
+
+### A. Redundant Auto-Failover Gateway
+
+Deploy on two or more mains-powered boards. Only the gateway with the cleanest router link connects to Wi-Fi; all others stand by on ESP-NOW.
+
+```cpp
+#include <Arduino.h>
+#include <EspHaCluster.h>
+
+using namespace esphacluster;
+
+EspHaCluster cluster;
+uint8_t entTemp, entRelay;
+
+void onRelayCmd(uint8_t idx, const char* key, int32_t val) {
+    digitalWrite(26, val ? HIGH : LOW);
+    cluster.setSwitchState(entRelay, val != 0);
+    cluster.pushCompactTelemetry(false, false);
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(26, OUTPUT);
+
+    ClusterConfig cfg;
+    cfg.nodeName          = "Garage Gateway";
+    cfg.role              = CLUSTER_ROLE_GATEWAY;
+    cfg.networkId         = 0x42;
+    cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
+    cfg.wifiSsid          = "YOUR_ROUTER_SSID";
+    cfg.wifiPassword      = "YOUR_ROUTER_PASSWORD";
+    cfg.mqttHost          = "192.168.1.100";
+    cfg.mqttPort          = 1883;
+    cfg.mqttUser          = "mqtt_user";
+    cfg.mqttPassword      = "mqtt_password";
+
+    entTemp  = cluster.addSensor("temp", "Garage Temperature", "temperature", "°C");
+    entRelay = cluster.addSwitch("relay", "Garage Floodlight", onRelayCmd);
+
+    cluster.begin(cfg);
+}
+
+void loop() {
+    cluster.loop();
+
+    static uint32_t lastMs = 0;
+    static bool schemaSent = false;
+    if (cluster.isHaReachable() && (millis() - lastMs >= 30000UL)) {
+        lastMs = millis();
+        cluster.setSensorFloat(entTemp, 21.4f);
+        cluster.pushCompactTelemetry(!schemaSent, false);
+        schemaSent = true;
+    }
+    delay(15);
+}
+```
+
+### B. Air-Gapped / Wi-Fi-less Multi-Hop Range Extender
+
+Leave `wifiSsid` and `mqttHost` empty to deploy a mains-powered repeater and actuator node hundreds of meters beyond router coverage:
+
+```cpp
+ClusterConfig cfg;
+cfg.nodeName          = "North Field Repeater";
+cfg.role              = CLUSTER_ROLE_GATEWAY;
+cfg.networkId         = 0x42;
+cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
+cfg.wifiSsid          = "";   // Disables Wi-Fi STA candidacy (Score = 0)
+cfg.mqttHost          = "";   // Auto-discovers cluster ESP-NOW channel 1..13
+```
+
+### C. Ultra-Low-Power Battery Leaf Node
+
+> **Hardware Note for ESP8266**: Connect `D0` (`GPIO16`) to `RST` to enable RTC timer wakeups from Deep Sleep. `ESP32` / `ESP32-C3` / `ESP32-S3` require no external jumper.
+
+<details>
+<summary><strong>View Battery Leaf Node Example (C++)</strong></summary>
+
+```cpp
+#include <Arduino.h>
+#include <EspHaCluster.h>
+
+using namespace esphacluster;
+
+EspHaCluster leaf;
+RTC_DATA_ATTR int16_t sleepMinutes = 10;
+uint8_t entTemp, entInterval;
+
+void onIntervalUpdated(uint8_t idx, const char* key, int32_t val) {
+    if (val >= 1 && val <= 240) sleepMinutes = static_cast<int16_t>(val);
+}
+
+void setup() {
+    ClusterConfig cfg;
+    cfg.nodeName          = "Orchard Soil Probe";
+    cfg.role              = CLUSTER_ROLE_BATTERY_LEAF;
+    cfg.networkId         = 0x42;
+    cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
+
+    entTemp     = leaf.addSensor("temp", "Soil Temperature", "temperature", "°C");
+    entInterval = leaf.addNumber("sleep_m", "Report Interval", 1, 240, "min", onIntervalUpdated);
+
+    leaf.begin(cfg);
+    leaf.setSensorFloat(entTemp, 17.8f);
+    leaf.setNumberValue(entInterval, sleepMinutes);
+    leaf.setBatteryStatus(95, 3310);
+
+    leaf.sendTelemetryAndDeepSleep(static_cast<uint32_t>(sleepMinutes) * 60UL);
+}
+
+void loop() {}
+```
+
+</details>
+
+### D. Transparent Chunked MQTT & Remote NTP Tunnel (with Cumulative Retry & Auto-Rediscovery)
+
+Migrate complex multi-entity MQTT applications (thermostats, coop/gate controllers, smart sockets) without rewriting JSON schemas:
+
+- **Cumulative Multi-Chunk Reassembly + End-to-End AEAD ACK**: Payloads up to `1,086 bytes` (up to 8 encrypted `144-byte` chunks) are segmented, paced with live RX draining, and reassembled by the Leader. Retransmissions (up to 3 attempts) preserve the same `transferId` so any single missing chunk completes the existing reassembly slot on the Leader and exits immediately upon receiving the encrypted `PKT_ACK_MAILBOX` confirmation.
+- **Automatic Broker & Home Assistant Recovery**: Both Home Assistant birth messages (`homeassistant/status = online`) **and** Mosquitto broker restarts (`mqttConnected: 0 → 1` / `__REDISC__` broadcast) automatically trigger all Leader and Follower nodes to re-register subscriptions and re-publish Auto-Discovery + live state within ~1 second.
+- **Topic Length Best Practice (`≤ 55 bytes`)**: `PayloadTunnelMqttPub::topic` carries 55 characters + `NUL` inside chunk 0 to fit within the 250-byte ESP-NOW v1 MTU. Keep Home Assistant discovery topics compact (e.g. `homeassistant/switch/pg/faro/config`) while preserving full `uniq_id` values inside the JSON payload.
+- **Mediated One-Shot NTP**: Follower gateways can query **one-shot NTP UTC time over ESP-NOW** (`requestClusterNtpEpoch()`) while completely disconnected from the Wi-Fi router. See [`examples/04_Advanced_CustomMqttTunnel`](examples/04_Advanced_CustomMqttTunnel/04_Advanced_CustomMqttTunnel.ino).
+
+---
+
+## Home Assistant Control Plane
+
+Upon MQTT connection, the active Leader automatically provisions a supervisor device named **`Cluster Gateway ESP-NOW`** *(default entity names are currently in Italian and can be renamed directly in Home Assistant or in source)*:
+
+| Entity (Default Name) | Type | Function |
+| :--- | :---: | :--- |
+| **Gateway Leader Attivo** | `sensor` | Displays current Leader name, 32-bit Hex NodeID, and 802.11 channel. |
+| **Score Stabilita Leader** | `sensor` | Real-time RF & broker health score ($0 \dots 1000$). |
+| **Nodi Accoppiati Attivi** | `sensor` | Total authorized nodes stored in the replicated NVS Whitelist. |
+| **Contatore Failover** | `sensor` | Cumulative leadership transitions. |
+| **Abilita Pairing Nuovi Nodi (60s)** | `button` | Opens a 60-second cryptographic onboarding window to issue unique 256-bit `NODE_KEY`s. |
+| **Revoca Nodo (ID Hex 8 cifre)** | `text` | Broadcasts an authenticated cluster-wide revocation banning a compromised/lost NodeID across all gateways. |
+| **Forza Rielezione Leader** | `button` | Forces immediate Leader step-down for live failover verification. |
+
+---
+
+## System Architecture & Protocol Deep Dive
 
 ```mermaid
 flowchart LR
@@ -188,170 +364,14 @@ sequenceDiagram
 | Deep Sleep (`599.978 s`) | `~600 s` | `15 µA` | `9.00 mAs` |
 | **Total per 10-Minute Cycle** | **`600 s`** | **`17.5 µA` avg** | **`10.51 mAs` (~3.2+ Years theoretical)** |
 
----
-
-## Installation
-
-### PlatformIO (Recommended)
-
-Add to your `platformio.ini`:
-
-```ini
-[env:esp32]
-platform = espressif32          ; Or espressif8266 (e.g. board = d1_mini)
-board = esp32doit-devkit-v1
-framework = arduino
-lib_deps =
-    https://github.com/lellosant/EspHaCluster.git
-    knolleary/PubSubClient @ ^2.8
-```
-
-### Arduino IDE / Portable Vendor Copy
-
-1. Download this repository as a `.ZIP` archive and select **Sketch → Include Library → Add .ZIP Library...** in Arduino IDE (install `PubSubClient` via Library Manager), **or**
-2. Copy the `EspHaCluster` directory directly into your project's `lib/EspHaCluster` folder.
-
----
-
-## Usage & Code Reference
-
-### A. Redundant Auto-Failover Gateway
-
-Deploy on two or more mains-powered boards. Only the gateway with the cleanest router link connects to Wi-Fi; all others stand by on ESP-NOW.
-
-```cpp
-#include <Arduino.h>
-#include <EspHaCluster.h>
-
-using namespace esphacluster;
-
-EspHaCluster cluster;
-uint8_t entTemp, entRelay;
-
-void onRelayCmd(uint8_t idx, const char* key, int32_t val) {
-    digitalWrite(26, val ? HIGH : LOW);
-    cluster.setSwitchState(entRelay, val != 0);
-    cluster.pushCompactTelemetry(false, false);
-}
-
-void setup() {
-    Serial.begin(115200);
-    pinMode(26, OUTPUT);
-
-    ClusterConfig cfg;
-    cfg.nodeName          = "Garage Gateway";
-    cfg.role              = CLUSTER_ROLE_GATEWAY;
-    cfg.networkId         = 0x42;
-    cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
-    cfg.wifiSsid          = "YOUR_ROUTER_SSID";
-    cfg.wifiPassword      = "YOUR_ROUTER_PASSWORD";
-    cfg.mqttHost          = "192.168.1.100";
-    cfg.mqttPort          = 1883;
-    cfg.mqttUser          = "mqtt_user";
-    cfg.mqttPassword      = "mqtt_password";
-
-    entTemp  = cluster.addSensor("temp", "Garage Temperature", "temperature", "°C");
-    entRelay = cluster.addSwitch("relay", "Garage Floodlight", onRelayCmd);
-
-    cluster.begin(cfg);
-}
-
-void loop() {
-    cluster.loop();
-
-    static uint32_t lastMs = 0;
-    static bool schemaSent = false;
-    if (cluster.isHaReachable() && (millis() - lastMs >= 30000UL)) {
-        lastMs = millis();
-        cluster.setSensorFloat(entTemp, 21.4f);
-        cluster.pushCompactTelemetry(!schemaSent, false);
-        schemaSent = true;
-    }
-    delay(15);
-}
-```
-
-### B. Air-Gapped / Wi-Fi-less Multi-Hop Range Extender
-
-Leave `wifiSsid` and `mqttHost` empty to deploy a mains-powered repeater and actuator node hundreds of meters beyond router coverage:
-
-```cpp
-ClusterConfig cfg;
-cfg.nodeName          = "North Field Repeater";
-cfg.role              = CLUSTER_ROLE_GATEWAY;
-cfg.networkId         = 0x42;
-cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
-cfg.wifiSsid          = "";   // Disables Wi-Fi STA candidacy (Score = 0)
-cfg.mqttHost          = "";   // Auto-discovers cluster ESP-NOW channel 1..13
-```
-
-### C. Ultra-Low-Power Battery Leaf Node
-
-> **Hardware Note for ESP8266**: Connect `D0` (`GPIO16`) to `RST` to enable RTC timer wakeups from Deep Sleep. `ESP32` / `ESP32-C3` / `ESP32-S3` require no external jumper.
-
-```cpp
-#include <Arduino.h>
-#include <EspHaCluster.h>
-
-using namespace esphacluster;
-
-EspHaCluster leaf;
-RTC_DATA_ATTR int16_t sleepMinutes = 10;
-uint8_t entTemp, entInterval;
-
-void onIntervalUpdated(uint8_t idx, const char* key, int32_t val) {
-    if (val >= 1 && val <= 240) sleepMinutes = static_cast<int16_t>(val);
-}
-
-void setup() {
-    ClusterConfig cfg;
-    cfg.nodeName          = "Orchard Soil Probe";
-    cfg.role              = CLUSTER_ROLE_BATTERY_LEAF;
-    cfg.networkId         = 0x42;
-    cfg.installPassphrase = "ReplaceWithStrongRandomSecretKey!";
-
-    entTemp     = leaf.addSensor("temp", "Soil Temperature", "temperature", "°C");
-    entInterval = leaf.addNumber("sleep_m", "Report Interval", 1, 240, "min", onIntervalUpdated);
-
-    leaf.begin(cfg);
-    leaf.setSensorFloat(entTemp, 17.8f);
-    leaf.setNumberValue(entInterval, sleepMinutes);
-    leaf.setBatteryStatus(95, 3310);
-
-    leaf.sendTelemetryAndDeepSleep(static_cast<uint32_t>(sleepMinutes) * 60UL);
-}
-
-void loop() {}
-```
-
-### D. Transparent Chunked MQTT & Remote NTP Tunnel (with Cumulative Retry & Auto-Rediscovery)
-
-Migrate complex multi-entity MQTT applications (thermostats, coop/gate controllers, smart sockets) without rewriting JSON schemas:
-
-- **Cumulative Multi-Chunk Reassembly + End-to-End AEAD ACK**: Payloads up to `1,086 bytes` (up to 8 encrypted `144-byte` chunks) are segmented, paced with live RX draining, and reassembled by the Leader. Retransmissions (up to 3 attempts) preserve the same `transferId` so any single missing chunk completes the existing reassembly slot on the Leader and exits immediately upon receiving the encrypted `PKT_ACK_MAILBOX` confirmation.
-- **Automatic Broker & Home Assistant Recovery**: Both Home Assistant birth messages (`homeassistant/status = online`) **and** Mosquitto broker restarts (`mqttConnected: 0 → 1` / `__REDISC__` broadcast) automatically trigger all Leader and Follower nodes to re-register subscriptions and re-publish Auto-Discovery + live state within ~1 second.
-- **Topic Length Best Practice (`≤ 55 bytes`)**: `PayloadTunnelMqttPub::topic` carries 55 characters + `NUL` inside chunk 0 to fit within the 250-byte ESP-NOW v1 MTU. Keep Home Assistant discovery topics compact (e.g. `homeassistant/switch/pg/faro/config`) while preserving full `uniq_id` values inside the JSON payload.
-- **Mediated One-Shot NTP**: Follower gateways can query **one-shot NTP UTC time over ESP-NOW** (`requestClusterNtpEpoch()`) while completely disconnected from the Wi-Fi router. See [`examples/04_Advanced_CustomMqttTunnel`](examples/04_Advanced_CustomMqttTunnel/04_Advanced_CustomMqttTunnel.ino).
-
----
-
-## Home Assistant Control Plane
-
-Upon MQTT connection, the active Leader automatically provisions a supervisor device named **`Cluster Gateway ESP-NOW`**:
-
-| Entity | Type | Function |
-| :--- | :---: | :--- |
-| **Gateway Leader Attivo** | `sensor` | Displays current Leader name, 32-bit Hex NodeID, and 802.11 channel. |
-| **Score Stabilita Leader** | `sensor` | Real-time RF & broker health score ($0 \dots 1000$). |
-| **Nodi Accoppiati Attivi** | `sensor` | Total authorized nodes stored in the replicated NVS Whitelist. |
-| **Contatore Failover** | `sensor` | Cumulative leadership transitions. |
-| **Abilita Pairing Nuovi Nodi (60s)** | `button` | Opens a 60-second cryptographic onboarding window to issue unique 256-bit `NODE_KEY`s. |
-| **Revoca Nodo (ID Hex 8 cifre)** | `text` | Broadcasts an authenticated cluster-wide revocation banning a compromised/lost NodeID across all gateways. |
-| **Forza Rielezione Leader** | `button` | Forces immediate Leader step-down for live failover verification. |
+> **Measurement Note**: Figures refer to a bare ESP module powered directly from a `3.2V` LiFePO4 cell (without onboard LDO voltage regulator or USB-to-UART bridge). Standard dev boards with AMS1117/CP2102 draw higher quiescent current during Deep Sleep.
 
 ---
 
 ## API Specification
+
+<details>
+<summary><strong>View Full API Reference Table</strong></summary>
 
 | Method | Scope | Description |
 | :--- | :---: | :--- |
@@ -368,6 +388,8 @@ Upon MQTT connection, the active Leader automatically provisions a supervisor de
 | `bool publishCustomMqtt(topic, payload, retain)` | Gateway | Publishes directly if Leader, or tunnels segmented AEAD frames through ESP-NOW if Follower. |
 | `bool requestClusterNtpEpoch(uint32_t& epoch)` | Gateway | Queries one-shot SNTP directly if Leader, or requests mediated NTP time over ESP-NOW from the Leader if Follower. |
 
+</details>
+
 ---
 
 ## Supported Hardware
@@ -382,6 +404,8 @@ Upon MQTT connection, the active Leader automatically provisions a supervisor de
 ---
 
 ## Licensing
+
+**100% free for personal, homelab, academic, and open-source projects under GNU GPLv3.**
 
 **`EspHaCluster`** is Copyright © 2026 **[lellosant](https://github.com/lellosant)** and is available under a **Dual-License** model:
 
