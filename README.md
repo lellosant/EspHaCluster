@@ -16,6 +16,8 @@
 
 </div>
 
+
+
 <details>
 <summary><strong>Table of Contents</strong></summary>
 
@@ -40,6 +42,8 @@
 </details>
 
 ---
+
+![EspHaCluster Overview](images/overview.jpg)
 
 ## Overview
 
